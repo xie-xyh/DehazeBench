@@ -252,3 +252,44 @@
 - **HuggingFace 权重与数据集**：拉取时设置 `export HF_ENDPOINT=https://hf-mirror.com`（例如 `daclip_ViT-B-32.pt`、`Fattal`、`HSTS` 均由 `hf-mirror.com` 直接高速下载）。
 - **ETH Zurich 官方数据**：`https://data.vision.ee.ethz.ch/cvl/ntire18/{o-haze/O-HAZE.zip,i-haze/I-HAZE.zip}` 可从 `d533` 直接 `curl` 下载。
 - **PyPI 依赖**：使用清华镜像 `-i https://pypi.tuna.tsinghua.edu.cn/simple`，并配合 `-c /home/xieyuhang/Learn/DehazeBench/pip_constraints.txt`。
+
+---
+
+## 8. 零样本海事基准评测（未专有微调基线）
+
+已完成全部 10 个模型（官方室外合成 / 真实世界预训练权重）+ 原始有雾基线在 **OWH**（`Mist`/`Moderate`/`Dense`/`real-test`）与 **MaritimeHaze**（`test`/`real_test`）共 **6 个测试划分、6,811 张图像** 上的全量零样本评测（2026-12-06）。
+
+### 8.1 评测脚本与一键复现
+
+脚本位于 `scripts/zeroshot_eval/`：
+- `common.py`：6 个测试划分、11 个评测臂、精度模式与平滑分块配置注册表；
+- `infer_worker.py`：隔离 `PYTHONPATH` 单任务推理器（支持断点续跑、超大图线性羽化分块、FP16 自动回退 FP32、无损 PNG 保存）；
+- `eval_metrics.py`：严格 RGB 口径全量指标评估器（GPU 加速 `PSNR`/`SSIM`/`LPIPS`/`NIQE`/`BRISQUE`/`MUSIQ`/`MANIQA`/`CLIP-IQA` + 多进程 CPU `FADE`/`CIEDE2000`/物理偏色诊断，与 `BasicSR` `eval_019b` 精度对齐至 4 位有效数字）；
+- `run_benchmark.py`：双卡 LPT 动态调度总控脚本；
+- `build_visuals_and_report.py`：汇总表、多模型 `3×4` 对比图板、3× 细节放大审计图与 5 张统计图表生成器。
+
+```bash
+conda activate dehazebench
+cd /home/xieyuhang/Learn/DehazeBench
+taskset -c 0-7,12-31 python scripts/zeroshot_eval/run_benchmark.py \
+  --stage all --gpus 0,1 --metrics-workers-per-gpu 2 --cpu-per-worker 6
+```
+
+### 8.2 产物位置（`outputs/zeroshot_benchmark/`，约 `74G`，已 `.gitignore`）
+
+- `images/<model_id>/<split_id>/<stem>.png`：**68,110** 张无损 PNG 输出；
+- `metrics_csv/` & `metrics_json/`：**66** 份逐图 CSV 与汇总 JSON（含 `MaritimeHaze` `per_regime`/`per_tier`/`per_source`）；
+- `summary/benchmark_summary.json` & `summary/tables/01–05_*.{md,csv}`：5 张结构化汇总表；
+- `visuals/plates/<split_id>/`：**52** 张多模型对比图板与细节放大审计图；
+- `visuals/charts/01–05_*.png`：**5** 张定量分析图。
+
+### 8.3 关键基线摘要与已验证模型注意点
+
+- **核心注意点**：
+  - `10_2024_CORUN-Colabator`：官方 `simple_test.py` 未做 BGR→RGB 转换，而其训练/测试数据加载器均为 `bgr2rgb=True`（**RGB**）；使用正确 RGB 推理在 SOTS-Outdoor 样图上 PSNR 提升 **+4.55 dB**（`24.34 → 28.89 dB`）。
+  - `05_2025_MB-TaylorFormerV2`：线性 Taylor 注意力在百万像素下对低精度极其敏感，**必须关闭 TF32 与 FP16（`matmul.allow_tf32=False`）**，否则出现 NaN 或 PSNR 暴跌 5–11 dB；此外 1080p 原生全图存在源于 `gt_size=256` 训练尺度的细密网格伪影。
+- **核心基线指标速查**：
+  - `OWH-Macro (Mist/Mod/Dense)`：`Hazy 13.29 dB` | 最优 PSNR：`CORUN 17.86`、`BiLaLoRA 17.75`、`CoA 17.66` | 最优 SSIM/LPIPS：`DEA-Net 0.8533 / 0.2232`。
+  - `MaritimeHaze-test (1,600)`：`Hazy 15.96 dB` | 最优 PSNR/SSIM：`WDMamba 19.61 / 0.8858`、`StarIR 18.97 / 0.8775`、`CORUN 18.88`、`DEA-Net 18.87`（域内参考 `019b = 28.08 / 0.9545`）。
+  - `OWH real-test (500)`：`Hazy FADE 4.372 / MUSIQ 53.24` | `BiLaLoRA 0.855 / 60.99`、`CORUN 1.144 / 63.88`、`CoA 1.168 / 52.52 (NIQE 4.705)`。
+  - `MaritimeHaze real_test (2,000)`：`Hazy FADE 4.023 / MUSIQ 47.70` | `BiLaLoRA 0.971 / 58.03`、`CORUN 1.307 / 64.07 (MANIQA 0.4125, CLIP-IQA 0.5655)`、`CoA 1.380 / 49.89 (NIQE 5.111)`。

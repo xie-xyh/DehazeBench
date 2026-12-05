@@ -368,8 +368,7 @@ m = CORUN(depth=4).cuda().eval()
 ckpt = torch.load("pretrained_weights/CORUN.pth", map_location="cpu")
 m.load_state_dict(ckpt["params_ema"], strict=True)
 nparam = sum(p.numel() for p in m.parameters()) / 1e6
-bgr = cv2.imread(SAMPLE_IN).astype(np.float32) / 255.0
-x = torch.from_numpy(bgr).permute(2, 0, 1).unsqueeze(0).cuda()
+x, _ = load_rgb_tensor(SAMPLE_IN)
 _, gt = load_rgb_tensor(SAMPLE_GT)
 xp, h, w = pad_to_mult(x, 16)
 torch.cuda.reset_peak_memory_stats()
@@ -378,13 +377,12 @@ with torch.no_grad():
 torch.cuda.synchronize()
 t0 = time.time()
 with torch.no_grad():
-    y_bgr = m(xp)[0][:, :, :h, :w]
+    y_rgb = m(xp)[0][:, :, :h, :w]
 torch.cuda.synchronize()
 dt = (time.time() - t0) * 1000
 vram = torch.cuda.max_memory_allocated() / 1024**2
-y_rgb = y_bgr[:, [2, 1, 0], :, :]
 psnr, ssim = eval_and_save(y_rgb, gt)
-print("RESULT_JSON:" + json.dumps({"params_m": round(nparam, 2), "time_ms": round(dt, 1), "vram_mb": round(vram, 1), "psnr": round(psnr, 2), "ssim": round(ssim, 4), "ckpt": "CORUN.pth(params_ema)", "out_shape": list(y_rgb.shape)}))
+print("RESULT_JSON:" + json.dumps({"params_m": round(nparam, 2), "time_ms": round(dt, 1), "vram_mb": round(vram, 1), "psnr": round(psnr, 2), "ssim": round(ssim, 4), "ckpt": "CORUN.pth(params_ema,RGB)", "out_shape": list(y_rgb.shape)}))
 """,
     },
 ]
