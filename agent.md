@@ -1,0 +1,254 @@
+# DehazeBench 开发与使用指南（d533）
+
+本文档维护 `/home/xieyuhang/Learn/DehazeBench` 的整体结构、统一 Git 管理规范、统一 Conda 环境、10 个 2024–2026 前沿去雾代码库、预训练权重、全量去雾基准数据集、端到端验证流程，以及本机 `d533` 的硬件/网络/百度网盘 CLI 工具说明。
+
+---
+
+## 1. 仓库定位与文件结构
+
+`DehazeBench` 基于前期调研文件 `dehazing_literature_survey_2024_2026.html`（收录 2024–2026 共 127 篇文献、88 个开源仓库）搭建，面向 **2× RTX 3090 / 4090（24GB 显存/卡）** 算力条件，筛选出 **10 个覆盖 2026 / 2025 / 2024 年份与全部五大技术范式**的代表性去雾代码库，统一构建在 `dehazebench` Conda 环境和单一 Git 仓库下。
+
+```text
+/home/xieyuhang/Learn/DehazeBench/
+├── .git/                                     # 统一 Git 仓库（main 分支；各子仓库原 .git 历史已清除）
+├── .gitignore                                # 排除 datasets/、checkpoints/、outputs/、权重二进制与软链接
+├── agent.md                                  # 本指南（仓库核心维护文档）
+├── dehazing_literature_survey_2024_2026.html # 2024–2026 去雾前沿文献深度综述
+├── pip_constraints.txt                       # 锁定 torch/torchvision/torchaudio/triton/numpy 版本约束
+├── repos/                                    # 10 个官方开源代码库（已移除各自 .git，保留完整源码）
+│   ├── 01_2026_BiLaLoRA/                     # CVPR 2026 | 双层定位 LoRA 真实去雾
+│   ├── 02_2026_StarIR/                       # IEEE TPAMI 2026 | 空频融合纯卷积
+│   ├── 03_2026_MDST-Dehaze/                  # Pattern Recognition 2026 | 傅里叶多域雾风格迁移
+│   ├── 04_2025_CoA/                          # CVPR 2025 | 压缩-自适应轻量真实去雾
+│   ├── 05_2025_MB-TaylorFormerV2/            # IEEE TPAMI 2025 | 线性复杂度泰勒 Transformer
+│   ├── 06_2025_WDMamba/                      # IEEE TCSVT 2025 | 小波退化先验 + Vision Mamba
+│   ├── 07_2025_ASTv2/                        # IEEE TPAMI 2025 | 自适应稀疏 Transformer
+│   ├── 08_2024_DEA-Net/                      # IEEE TIP 2024 | 细节增强卷积 + 内容引导注意力
+│   ├── 09_2024_ConvIR/                       # IEEE TPAMI 2024 | 隐式频域调制纯卷积
+│   └── 10_2024_CORUN-Colabator/              # NeurIPS 2024 Spotlight | 协同物理深度展开 + 一致性伪标签
+├── checkpoints/                              # 统一预训练权重库（56 份权重；已软链接至各 repo 默认路径）
+│   ├── 01_2026_BiLaLoRA/ ... 10_2024_CORUN-Colabator/
+│   └── shared/                               # 共享多模态先验（CLIP RN101/ViT-B-32、DA-CLIP ViT-B-32）
+├── datasets/                                 # 全量 22 组去雾训练与评测基准（含 3 组本地海事软链接）
+│   ├── ITS-Train/                            # RESIDE ITS 室内训练集
+│   ├── OTS-Train/                            # RESIDE OTS_BETA 室外训练集
+│   ├── SOTS-Test/                            # RESIDE SOTS 室内 + 室外评测集
+│   ├── RESIDE-6K/                            # RESIDE-6K 训练 + 测试集
+│   ├── Haze4K/                               # Haze4K 训练 + 测试集（含透射率）
+│   ├── Dense-Haze/                           # NTIRE Dense-Haze 真实浓雾
+│   ├── NH-HAZE/                              # NTIRE NH-HAZE 真实非均匀雾
+│   ├── O-HAZE/                               # NTIRE O-HAZE 室外真实雾（ETH 官方）
+│   ├── I-HAZE/                               # NTIRE I-HAZE 室内真实雾（ETH 官方）
+│   ├── SateHaze1k/                           # SateHaze1k（Thin / Moderate / Thick）
+│   ├── BeDDE/                                # BeDDE 真实多城市配对雾图与掩码
+│   ├── NHR/                                  # NHR 夜间雾霾合成基准（3R）
+│   ├── RTTS/                                 # RESIDE RTTS 真实雾天目标与去雾评测集
+│   ├── URHI/                                 # 去重版 URHI 真实无标注雾图训练集
+│   ├── RIDCP500/                             # 500 清晰图 + RA-Depth 深度图（在线合雾）
+│   ├── Real_500_Foggy/                       # 真实雾天评测集（BiLaLoRA / CoA 基准）
+│   ├── Fattal/                               # Fattal 经典真实雾图集
+│   ├── HSTS/                                 # RESIDE HSTS 真实雾图集
+│   ├── MDST_Samples -> ../checkpoints/03_2026_MDST-Dehaze/extracted/datasets
+│   ├── OWH -> /home/xieyuhang/Learn/BasicSR/datasets/OWH
+│   ├── OWI -> /home/xieyuhang/Learn/BasicSR/datasets/OWI
+│   └── MaritimeHaze -> /home/xieyuhang/Learn/BasicSR/datasets/MaritimeHaze
+├── scripts/
+│   ├── link_checkpoints.sh                   # 一键重建全部 10 个仓库内预训练权重软链接
+│   └── verify_all_models.py                  # 10 模型统一端到端 GPU 校验脚本（子进程隔离 PYTHONPATH）
+└── outputs/
+    └── verify_samples/                       # 校验输出去雾样图与 verify_report.json
+```
+
+### 1.1 统一 Git 管理说明
+
+- 已删除 `repos/` 下 10 个子仓库原本各自的 `.git` 目录，并在 `/home/xieyuhang/Learn/DehazeBench` 根目录初始化单一 Git 仓库（默认分支 `main`）；每个子仓库的原始上游 URL 与拉取 commit hash 保留在第 3 节表格中以便溯源。
+- `.gitignore` 已排除 `/datasets/`、`/checkpoints/`、`/outputs/`、`experiments/`、`tb_logger/`、`swanlog/`、全部权重/压缩包/缓存文件，以及 17 处机器路径相关的权重软链接。
+- 跨机克隆本仓库并同步 `checkpoints/` 后，运行 `bash scripts/link_checkpoints.sh` 即可一键恢复所有子仓库内部权重软链接。
+
+---
+
+## 2. 统一 Conda 环境（`dehazebench`）
+
+- **环境路径**：`/home/xieyuhang/miniconda3/envs/dehazebench`
+- **构建方式**：从本机 `basicsr` Conda 环境克隆迁移，复用了已验证的 PyTorch + CUDA 11.8 + `mamba_ssm` / `causal_conv1d` 编译产物，并补齐了全部 10 个仓库所需的轻量级依赖。
+- **核心版本**：
+  - `Python 3.10.20`
+  - `torch 2.1.1+cu118` / `torchvision 0.16.1+cu118` / `torchaudio 2.1.1+cu118` / `triton 2.1.0`
+  - `numpy 1.26.4`（兼容 `MDST-Dehaze` 等要求 `numpy<=1.26` 的仓库）
+  - `mamba_ssm 1.0.1`、`causal_conv1d 1.0.0`（支持 `WDMamba`）
+  - `timm 1.0.30`、`einops 0.8.2`、`clip 1.0`、`open_clip_torch 2.26.1`、`pyiqa 0.1.16`、`lpips 0.1.4`
+  - `PyWavelets 1.6.0`、`pytorch_wavelets 1.3.0`、`pytorch-msssim 1.0.0`、`torchmetrics 1.4.3`、`kornia 0.7.3`、`albumentations 1.4.11`、`omegaconf 2.4.0`、`mat73 0.65`、`warmup_scheduler 0.3`、`natsort`、`yacs`、`thop`、`h5py`、`gdown`、`ipython`
+
+### 环境维护关键约束（重要）
+
+1. **禁止升级核心底层包**：后续向 `dehazebench` 安装新包时，务必使用 `-c /home/xieyuhang/Learn/DehazeBench/pip_constraints.txt` 或 `--no-deps`，禁止 `pip` 自动升级 `torch`、`torchvision`、`torchaudio`、`triton`、`numpy`，否则会破坏 `mamba_ssm` 与 `causal_conv1d` 的 cu118 扩展。
+   ```bash
+   conda activate dehazebench
+   pip install -c /home/xieyuhang/Learn/DehazeBench/pip_constraints.txt <pkg> -i https://pypi.tuna.tsinghua.edu.cn/simple
+   ```
+2. **禁止在全局 `site-packages` 安装任意子仓库自带的 `basicsr`**：`StarIR`、`MB-TaylorFormerV2`、`WDMamba`、`ASTv2`、`CORUN-Colabator` 各自包含不同魔改版本的 `basicsr/`。本环境已卸载全局 editable `basicsr`，并为缺少自动生成版本文件的子仓库生成了本地 `basicsr/version.py`。运行任意子仓库时，只需进入该仓库目录并设置对应的 `PYTHONPATH`（见第 3 节）即可彻底避免模块冲突。
+
+---
+
+## 3. 精选 10 个代码库清单与使用速查
+
+全部 10 个模型均在单卡 RTX 3090（24GB）上通过真实 SOTS 非正方形图像端到端 GPU 验证（参数量 **1.69M–18.67M**，单图推理显存 **187.9MB–2.15GB**），在双卡 3090/4090 上训练与推理资源开销完全可控。
+
+| 编号 | 模型目录 | 年份 / 会议期刊 | 综述编号 | 技术范式 | 上游仓库 (`commit`) | 参数量 | SOTS 实测耗时 / 峰值显存 | 校验样本 PSNR / SSIM | 涵盖训练/测试基准 |
+| --- | --- | --- | :---: | --- | --- | ---: | ---: | --- | --- |
+| 01 | `01_2026_BiLaLoRA` | **2026** / CVPR | #001 | LoRA + CLIP 真实域自适应 | `YanZhang-zy/BiLaLoRA` (`94810c3`) | 3.76M | 27.7 ms / 322.6 MB | 22.39 dB / 0.9428 (Outdoor) | ITS/OTS/SOTS, Haze4K, RIDCP500, Real_500_Foggy, RTTS, URHI, Fattal |
+| 02 | `02_2026_StarIR` | **2026** / IEEE TPAMI | #066 | 纯卷积空频融合（Star 运算） | `c-yn/StarIR` (`fc5f368`) | 3.55M | 124.8 ms / 1068.8 MB | 38.57 dB / 0.9942 (Indoor) | ITS, OTS, SOTS, RESIDE-6K, Haze4K, Dense-Haze, NH-HAZE, SateHaze1k |
+| 03 | `03_2026_MDST-Dehaze` | **2026** / PR | #078 | 傅里叶多域雾风格迁移（弱监督） | `CunchuanHuang/MDST-Dehaze` (`0b4ca5e`) | 1.72M | 18.5 ms / 406.7 MB | 19.71 dB / 0.9219 (Outdoor) | OTS/SOTS, I-HAZE, O-HAZE, BeDDE, NHR, RTTS, MDST_Samples |
+| 04 | `04_2025_CoA` | **2025** / CVPR | #004 | 蒸馏压缩 + 真实域 EMA 自适应 | `YanZhang-zy/CoA` (`96dba6f`) | 1.69M (`Student_x`) | 8.6 ms / 187.9 MB | 24.38 dB / 0.9481 (Outdoor) | OTS/SOTS, Haze4K, URHI, Real_500_Foggy, RTTS, Fattal |
+| 05 | `05_2025_MB-TaylorFormerV2` | **2025** / IEEE TPAMI | #086 | 线性复杂度多分支泰勒 Transformer | `FVL2020/MB-TaylorFormerV2` (`1179060`) | 2.63M (`B`) | 756.3 ms / 2099.6 MB | 37.24 dB / 0.9882 (Indoor) | ITS, OTS, SOTS, Haze4K, Dense-Haze, NH-HAZE, O-HAZE |
+| 06 | `06_2025_WDMamba` | **2025** / IEEE TCSVT | #041 | 小波低频先验 + Vision Mamba | `SunJ000/WDMamba` (`f3b1395`) | 11.25M | 70.6 ms / 335.4 MB | 27.73 dB / 0.9462 (Indoor) | RESIDE-6K, Haze4K, Dense-Haze, NH-HAZE, O-HAZE |
+| 07 | `07_2025_ASTv2` | **2025** / IEEE TPAMI | #088 | 自适应稀疏 Transformer | `joshyZhou/ASTv2` (`62f56aa`) | 13.25M | 553.1 ms / 2145.8 MB | 34.33 dB / 0.9896 (Outdoor) | OTS, SOTS, Dense-Haze |
+| 08 | `08_2024_DEA-Net` | **2024** / IEEE TIP | #056 | 细节增强重参数卷积 + CGA | `cecret3350/DEA-Net` (`599d4d5`) | 3.65M | 31.9 ms / 418.6 MB | 39.97 dB / 0.9917 (Indoor) | ITS, OTS, SOTS, Haze4K |
+| 09 | `09_2024_ConvIR` | **2024** / IEEE TPAMI | #054 | 纯卷积隐式频域调制 U-Net | `c-yn/ConvIR` (`05dcbff`) | 8.63M (`base`) | 64.5 ms / 529.0 MB | 42.13 dB / 0.9936 (Indoor) | ITS, OTS, SOTS, Haze4K, Dense-Haze, NH-HAZE, O-HAZE, I-HAZE, SateHaze1k, NHR |
+| 10 | `10_2024_CORUN-Colabator` | **2024** / NeurIPS Spotlight | #106 | 协同物理深度展开 + 一致性伪标签 | `cnyvfang/CORUN-Colabator` (`3c63f88`) | 18.67M | 265.7 ms / 504.1 MB | 24.34 dB / 0.9486 (Outdoor) | RIDCP500, URHI (cleaned), RTTS, Fattal, ITS/OTS |
+
+### 各模型运行要点与接口差异说明
+
+1. **`01_2026_BiLaLoRA`**（`PYTHONPATH=.`）：
+   - 输入需经 CLIP 均值/方差归一化：`mean=(0.48145466, 0.4578275, 0.40821073)`、`std=(0.26862954, 0.26130258, 0.27577711)`；尺寸对齐 `16` 的倍数。
+   - 推理先加载 `weight/Base.pth`，再调用 `inject_lora_to_layers` 注入 `weight/LoRA.pth` 中的 `nas_lora_config` 与 `lora_state_dict`。
+   - 入口：`python BiLaLoRA_Test.py` / `python BiLaLoRA_Train.py`（已软链接 `weight/` 与 `clip_model/`）。
+2. **`02_2026_StarIR`**（`PYTHONPATH=.`）：
+   - 内部含 4× 下采样 + 8×8 频域分块，**输入高宽必须填充至 `32` 的倍数**（`pad_mult=32`），否则 `einops` 报维度整除错误。
+   - 入口：`python demo.py --task Dehazing ...` 或 `cd Dehazing && PYTHONPATH=.. python evaluation_from_data.py --data ITS`；训练：`CONFIG=Dehazing/Options/ITS.yml python train_StarIR.py`。
+3. **`03_2026_MDST-Dehaze`**（`PYTHONPATH=.`）：
+   - 两阶段结构：雾生成（`C2H.pth`）与去雾（`DSNet.Encoder` 加载 `Sen.pth` + `DSNet.Decoder` 加载 `Tde.pth`），对齐 `16` 的倍数。
+   - 入口：`cd scripts && python inference_H2C.py` / `bash run.sh`（配置位于 `configs/configs_*.py`）。
+4. **`04_2025_CoA`**（`PYTHONPATH=.`）：
+   - 同 `BiLaLoRA` 使用 CLIP 均值/方差归一化、对齐 `16` 倍数；模型前向返回 tuple，取 `[0]`。
+   - 重参数化推理模型 `Student_x` 加载 `model/EMA_model/EMA_r.pth`（1.69M，单图仅 8.6ms）；蒸馏训练还包含 `Teacher.pth`（52.83M）与 `imagenet_model/res2net101_v1b_26w_4s-0812c246.pth`。
+   - 入口：`python Eval.py` / `python KD.py` / `python EMA.py`。
+5. **`05_2025_MB-TaylorFormerV2`**（`PYTHONPATH=.`）：
+   - 权重键为 `checkpoint["params"]`，加载时须遵循官方 `strict=False`（仅缺少 22 个固定常量 buffer `*.one_M`，无额外键），对齐 `8` 的倍数。
+   - 入口：`cd Dehazing && PYTHONPATH=.. python test.py --size B --weights pretrained_models/ITS-B.pth ...`。
+6. **`06_2025_WDMamba`**（`PYTHONPATH=.`）：
+   - 依赖 CUDA `mamba_ssm` + `causal_conv1d` + `pytorch_wavelets`；测试前向调用 `EnhanceNet.restoration_network(x)`，权重键 `params`，对齐 `8` 的倍数。
+   - 入口：`PYTHONPATH=. python inference.py -i <in> -g <gt> -w pretrained_models/reside6k_32.15.pth -o <out>`；训练脚本 `train_haze4k.sh` / `train_reside_6k.sh`。
+7. **`07_2025_ASTv2`**（`PYTHONPATH=.`）：
+   - 官方 `Dehaze/test_Haze_SOTS.py` 在 SOTS-Outdoor 上采用 `256×256` 滑窗（overlap=200）或整图 `16` 倍数填充推理，权重键 `params`。
+   - 入口：`cd Dehaze && PYTHONPATH=.. python test_Haze_SOTS.py ...`；训练：`./train.sh Dehaze/Options/RealDehazing_ASTv2_syn.yml`。
+8. **`08_2024_DEA-Net`**（`cd code && PYTHONPATH=.`）：
+   - 推理使用重参数化版 `model.Backbone`，权重直接为 `state_dict`，对齐 `4` 的倍数；训练使用 `code/train.py`（DEConv 多分支训练后再经 `code/reparam.py` 合并）。
+9. **`09_2024_ConvIR`**（`cd Dehazing/ITS && PYTHONPATH=.` 或 `Dehazing/OTS`）：
+   - `build_net(version, data)` 中 `version` 为 `small`/`base`/`large`，模型输出 3 尺度列表，取最终尺度 `[2]`；权重键 `state_dict['model']`，对齐 `32` 的倍数。
+10. **`10_2024_CORUN-Colabator`**（**必须设置 `PYTHONPATH=.:basicsr_modified:corun_colabator`**）：
+    - 官方 `corun_colabator/simple_test.py` 直接读取 OpenCV **BGR** 图像送入 `CORUN(depth=4)`，输出列表取 `[0]`，权重键 `params_ema`，对齐 `16` 的倍数。
+    - 阶段 2 Colabator 伪标签微调所需的 `daclip_ViT-B-32.pt` 已就位并软链接至 `pretrained_weights/daclip_ViT-B-32.pt`。
+
+---
+
+## 4. 预训练权重清单与目录映射（`checkpoints/`）
+
+所有官方权重统一保存在 `/home/xieyuhang/Learn/DehazeBench/checkpoints/`（共 56 个权重文件，约 3.3GB），并已通过 `scripts/link_checkpoints.sh` 软链接接入各仓库默认预期路径：
+
+| 模型 | 统一存储目录 | 已下载权重文件 | 仓库内软链接映射 |
+| --- | --- | --- | --- |
+| `01_2026_BiLaLoRA` | `checkpoints/01_2026_BiLaLoRA/extracted/weight/` | `Base.pth`, `LoRA.pth` | `repos/01_2026_BiLaLoRA/weight` (+ `clip_model -> shared/clip`) |
+| `02_2026_StarIR` | `checkpoints/02_2026_StarIR/Dehazing/` | `StarIR-{ITS,Haze4k,Dense-Haze,NH-HAZE,RESIDE-6K,SateHaze1k-Thin/Moderate/Thick}.pth`（8 个） | `repos/02_2026_StarIR/Dehazing/pretrained_models` |
+| `03_2026_MDST-Dehaze` | `checkpoints/03_2026_MDST-Dehaze/extracted/checkpoints/` | `outdoor/`, `NHR/`, `example/` 各含 `C2H.pth`, `Sen.pth`, `Tde.pth`（9 个） | `repos/03_2026_MDST-Dehaze/results/checkpoints` |
+| `04_2025_CoA` | `checkpoints/04_2025_CoA/extracted/model/` | `EMA_model/{EMA,EMA_r}.pth`, `Student_model/Student.pth`, `Teacher_model/Teacher.pth`, `imagenet_model/res2net101_v1b_26w_4s-0812c246.pth` | `repos/04_2025_CoA/model/{EMA_model,Student_model,Teacher_model,imagenet_model}` (+ `clip_model -> shared/clip`) |
+| `05_2025_MB-TaylorFormerV2` | `checkpoints/05_2025_MB-TaylorFormerV2/` | `ITS-{B,L}.pth`, `OTS-{B,L}.pth`, `HAZE4K-{B,L}.pth`, `Densehaze-B-1695.pth`（7 个） | `repos/05_2025_MB-TaylorFormerV2/Dehazing/pretrained_models` |
+| `06_2025_WDMamba` | `checkpoints/06_2025_WDMamba/extracted/WDMamba_ckpts/` | `reside6k_32.15.pth`, `haze4k_35.88.pth`, `Dense_17.52.pth`, `NH_20.83.pth`, `Ohaze_1200_1600_27.22.pth`（5 个） | `repos/06_2025_WDMamba/pretrained_models` |
+| `07_2025_ASTv2` | `checkpoints/07_2025_ASTv2/` | `synHaze_ASTv2.pth` | `repos/07_2025_ASTv2/Dehaze/preTrained` |
+| `08_2024_DEA-Net` | `checkpoints/08_2024_DEA-Net/trained_models/` | `ITS/PSNR4131_SSIM9945.pth`, `OTS/PSNR3659_SSIM9897.pth`, `HAZE4K/PSNR3426_SSIM9885.pth`（3 个） | `repos/08_2024_DEA-Net/trained_models` |
+| `09_2024_ConvIR` | `checkpoints/09_2024_ConvIR/` | `{its,ots,haze4k,densehaze,nhhaze,ohaze}-{small,base}.pkl`（12 个） | `repos/09_2024_ConvIR/Dehazing/{ITS,OTS}/pretrained_models` |
+| `10_2024_CORUN-Colabator` | `checkpoints/10_2024_CORUN-Colabator/` | `CORUN.pth` | `repos/10_2024_CORUN-Colabator/pretrained_weights/CORUN.pth` |
+| 共享视觉先验 | `checkpoints/shared/` | `clip/RN101.pt`, `clip/ViT-B-32.pt`, `daclip_ViT-B-32.pt` | 已链接至 `BiLaLoRA`、`CoA`、`CORUN-Colabator` |
+
+---
+
+## 5. 全量数据集位置与组织清单（`datasets/`）
+
+所有数据统一位于 `/home/xieyuhang/Learn/DehazeBench/datasets/`（共 **22 组数据集**，完整覆盖 10 个代码库在代码、README、Options 配置与论文中涉及的全部合成、真实浓雾/非均匀雾、遥感、夜间、无标注真实域、在线合雾与海事水面基准）：
+
+### 5.1 合成配对与遥感/夜间基准
+
+| 数据集目录 | 子目录结构与样本量 | 典型适用模型 |
+| --- | --- | --- |
+| `ITS-Train/` | `haze/`（13,990 张）、`clear_images/`（1,399 张） | StarIR, MB-TaylorFormerV2, DEA-Net, ConvIR, BiLaLoRA |
+| `OTS-Train/` | `haze/`（72,135 张，已合并 `part1–4`）、`clear/`（2,061 张） | StarIR, MB-TaylorFormerV2, ASTv2, DEA-Net, ConvIR, CoA |
+| `SOTS-Test/` | `valid_indoor/{input: 500, gt: 50}`、`valid_outdoor/{input: 500, gt: 492}` | 全部 10 模型通用合成基准评测 |
+| `RESIDE-6K/` | `train/{hazy, gt}`（6,000 对）、`test/{hazy, gt}`（1,000 对） | StarIR, WDMamba, ConvIR |
+| `Haze4K/` | `train/{haze, gt, trans}`（3,000 对）、`test/{haze, gt, trans}`（1,000 对） | BiLaLoRA, StarIR, CoA, MB-TaylorFormerV2, WDMamba, DEA-Net, ConvIR |
+| `SateHaze1k/` | `SateHaze1k-{Thin, Moderate, Thick}/{train, test}/{hazy, gt}`（共 2,186 张） | StarIR, ConvIR |
+| `NHR/` | `ChallengeData-II-RESIDE/{clear_images, nighttimeHazy}`（共 26,910 张）+ `train.json` / `val.json` | MDST-Dehaze, ConvIR（夜间去雾） |
+
+### 5.2 真实配对与浓雾/非均匀雾基准
+
+| 数据集目录 | 子目录结构与样本量 | 典型适用模型 |
+| --- | --- | --- |
+| `Dense-Haze/` | `train_dense/{haze: 50, clear_images: 50}`、`valid_dense/{input: 5, gt: 5}` | StarIR, MB-TaylorFormerV2, WDMamba, ASTv2, ConvIR |
+| `NH-HAZE/` | `train_NH/{haze: 50, clear_images: 50}`、`valid_NH/{input: 5, gt: 5}` | StarIR, MB-TaylorFormerV2, WDMamba, ConvIR |
+| `O-HAZE/` | `GT/`（45 张）与 `hazy/`（45 张，已软链接指向 `# O-HAZY NTIRE 2018/{GT,hazy}`） | MB-TaylorFormerV2, WDMamba, ConvIR, MDST-Dehaze |
+| `I-HAZE/` | `GT/`（30 张）与 `hazy/`（30 张，已软链接指向 `# I-HAZY NTIRE 2018/{GT,hazy}`） | ConvIR, MDST-Dehaze |
+| `BeDDE/` | `BeDDE/<23_cities>/{fog, gt, mask}`（231 张真实多城市雾图、清晰图与评估掩码） | MDST-Dehaze（VI/RI 真实评测） |
+
+### 5.3 真实无参考域适配与在线合雾基准
+
+| 数据集目录 | 子目录结构与样本量 | 典型适用模型 |
+| --- | --- | --- |
+| `RTTS/` | `JPEGImages/`（4,322 张真实雾图）+ VOC `Annotations/`、`ImageSets/` | CORUN-Colabator, BiLaLoRA, CoA, MDST-Dehaze |
+| `URHI/` | `UnannotatedHazyImages-cleaned/`（3,728 张已去除 RTTS 重复项的真实雾图） | CORUN-Colabator, CoA, BiLaLoRA |
+| `RIDCP500/` | `rgb_500/`（500 张高清无雾图）+ `depth_500/`（500 个 RA-Depth `.npy` 深度图） | CORUN-Colabator, BiLaLoRA（在线物理合雾训练） |
+| `Real_500_Foggy/` | `500_foggy/`（500 张真实雾图，无 GT） | BiLaLoRA, CoA 真实评测基准 |
+| `Fattal/` | 37 张经典 Fattal 真实雾图 | CORUN-Colabator, BiLaLoRA, CoA |
+| `HSTS/` | 10 张 RESIDE HSTS 真实雾图 | 真实去雾定性对比 |
+| `MDST_Samples/` | 软链接 -> `checkpoints/03_2026_MDST-Dehaze/extracted/datasets`（`NHR`/`outdoor`/`example`） | MDST-Dehaze 快速冒烟测试 |
+
+### 5.4 本地海事与水面去雾数据集（软链接复用）
+
+| 数据集目录 | 指向源路径 | 规模摘要 |
+| --- | --- | --- |
+| `OWH/` | `/home/xieyuhang/Learn/BasicSR/datasets/OWH` | `Mixed`（train 24,381 / test 2,711）、`Mist`、`Moderate`、`Dense`、`Unpaired`、`real-test`（500） |
+| `OWI/` | `/home/xieyuhang/Learn/BasicSR/datasets/OWI` | `train`（1,858）、`val`、`pseudo_bila_base`（水面真实域适配池） |
+| `MaritimeHaze/` | `/home/xieyuhang/Learn/BasicSR/datasets/MaritimeHaze` | `train`（12,800）、`val`（1,600）、`test`（1,600）、`real_test`（2,000） |
+
+> 注意：请勿覆盖或改动软链接指向 `/home/xieyuhang/Learn/BasicSR/datasets/` 的源数据目录。
+
+---
+
+## 6. d533 硬件运行规范与端到端验证
+
+- **机器配置**：`d533` 配备 **2× NVIDIA GeForce RTX 3090（24GB × 2）**。
+- **CPU 绑定与双卡 NCCL 规范（与 BasicSR 保持一致）**：
+  - 手动启动训练或评估前先检查 `nvidia-smi`。
+  - 在 `d533` 上手动启动任务时，使用 `taskset -c 0-7,12-31` 包住整条命令。
+  - 双卡分布式（DDP）任务同时设置 `NCCL_P2P_DISABLE=1 NCCL_IB_DISABLE=1`。
+- **一键校验全部 10 个模型**：
+  ```bash
+  conda activate dehazebench
+  cd /home/xieyuhang/Learn/DehazeBench
+  CUDA_VISIBLE_DEVICES=0 taskset -c 0-7,12-31 python scripts/verify_all_models.py
+  ```
+  脚本会在隔离的 `PYTHONPATH` 子进程中依次加载 10 个模型的官方预训练权重，对真实非正方形 SOTS 图像执行推理并将结果图保存至 `outputs/verify_samples/`，同时生成结构化报告 `outputs/verify_samples/verify_report.json`。
+
+---
+
+## 7. 本机工具与网络说明（同步自 `/home/xieyuhang/Learn/BasicSR/AGENTS.md`）
+
+### 7.1 百度网盘 CLI（`baidupcs`）
+
+- `baidupcs` 已安装在 `~/.local/bin/baidupcs`，该目录已加入 `PATH`；可直接运行 `baidupcs --help`。
+- 源码位于 `~/src/BaiduPCS-Go`，Go 工具链位于 `~/.local/opt/go1.27.4`，`go` 和 `gofmt` 也可直接从 `PATH` 调用。
+- 默认下载目录为 `~/Downloads/BaiduPCS`；下载到指定目录可使用 `baidupcs download <网盘路径> --saveto <本地目录>`。
+- 操作网盘前先运行 `baidupcs who` 检查登录状态；常用命令包括 `baidupcs ls /`、`baidupcs download <网盘路径>` 和 `baidupcs transfer <分享链接> <提取码>`（若出现文件重复报错，可加 `--collect` 转存至当前工作目录）。
+- 未登录时，让用户在终端交互完成 `baidupcs login`；不要在文件、命令参数或回复中记录、回显密码、Cookie、BDUSS 或 STOKEN。
+- 2026-12-02 已验证账号 `xie_xyh` 登录、配额查询和分享转存功能。登录会话由 BaiduPCS-Go 用户配置保存，其他 agent 直接调用 CLI 即可，不要读取或输出配置中的认证信息；会话失效时请用户重新登录。
+- 转存功能测试文件位于网盘 `/BaiduPCS-Go/weight.rar`，除非用户明确要求，不要重复转存或删除该文件。
+- 已按项目 SVIP 建议设置 `max_parallel=10`、`max_download_load=2`、`cache_size=256KB`，下载不限速；普通 `baidupcs download` 会自动使用这些配置。2026-12-02 同一测试文件的下载耗时由约 28 秒降至约 3.6 秒。
+- 本次 `DehazeBench` 搭建已在网盘中整理保存以下目录以便复现或跨机同步：
+  - `/DehazeBench_weights/`（含 `01_BiLaLoRA`、`02_StarIR`、`05_MBTaylorFormerV2`、`06_WDMamba`、`07_ASTv2`、`08_DEANet`、`09_ConvIR` 官方分享转存）
+  - `/DehazeBench_datasets/`（含 `StarIR_Dehazing`、`Haze4K`、`Real_Data`、`OTS`、`RTTS`、`URHI`、`RIDCP500`、`BeDDE`、`NHR_3R`、`IHAZE`）
+  - `/数据集/`（含原有 `SOTS-Test.zip`、`Dense-Haze.zip`、`NH-HAZE.zip`、`ITS-Train/`、`RESIDE.zip`）
+
+### 7.2 d533 网络与镜像使用说明
+
+- **GitHub 克隆**：`d533` 上直连 `https://github.com` 易超时，但 SSH（`git@github.com:<owner>/<repo>.git`）可直接连通且已配置认证，新增或更新仓库优先使用 SSH URL。
+- **HuggingFace 权重与数据集**：拉取时设置 `export HF_ENDPOINT=https://hf-mirror.com`（例如 `daclip_ViT-B-32.pt`、`Fattal`、`HSTS` 均由 `hf-mirror.com` 直接高速下载）。
+- **ETH Zurich 官方数据**：`https://data.vision.ee.ethz.ch/cvl/ntire18/{o-haze/O-HAZE.zip,i-haze/I-HAZE.zip}` 可从 `d533` 直接 `curl` 下载。
+- **PyPI 依赖**：使用清华镜像 `-i https://pypi.tuna.tsinghua.edu.cn/simple`，并配合 `-c /home/xieyuhang/Learn/DehazeBench/pip_constraints.txt`。

@@ -1,0 +1,56 @@
+# Datasets, checkpoints, and experiment artifacts
+/datasets/
+/checkpoints/
+/outputs/
+experiments/
+tb_logger/
+swanlog/
+wandb/
+
+# Model weight & archive binaries
+*.pth
+*.pt
+*.pkl
+*.ckpt
+*.bin
+*.onnx
+*.safetensors
+*.zip
+*.rar
+*.tar
+*.tar.gz
+*.7z
+*.z0[0-9]
+*.npy
+*.mat
+*.h5
+*.lmdb
+
+# Machine-specific checkpoint symlinks inside repos (recreated by scripts/link_checkpoints.sh)
+repos/01_2026_BiLaLoRA/weight
+repos/01_2026_BiLaLoRA/clip_model
+repos/02_2026_StarIR/Dehazing/pretrained_models
+repos/03_2026_MDST-Dehaze/results/checkpoints
+repos/04_2025_CoA/clip_model
+repos/04_2025_CoA/model/EMA_model
+repos/04_2025_CoA/model/Student_model
+repos/04_2025_CoA/model/Teacher_model
+repos/04_2025_CoA/model/imagenet_model
+repos/05_2025_MB-TaylorFormerV2/Dehazing/pretrained_models
+repos/06_2025_WDMamba/pretrained_models
+repos/07_2025_ASTv2/Dehaze/preTrained
+repos/08_2024_DEA-Net/trained_models
+repos/09_2024_ConvIR/Dehazing/ITS/pretrained_models
+repos/09_2024_ConvIR/Dehazing/OTS/pretrained_models
+repos/10_2024_CORUN-Colabator/pretrained_weights/
+
+# Python / build / OS junk
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+build/
+dist/
+.DS_Store
+*.swp
+*.log
