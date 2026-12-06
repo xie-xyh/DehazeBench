@@ -334,10 +334,19 @@ taskset -c 0-7,12-31 python scripts/zeroshot_eval/run_benchmark.py \
 
 ### 9.3 Colab 账户 A ↔ Drive 账户 B 自动化流水线（`colab/`）
 
-- `colab/setup_env.sh`：自动检测 GPU 架构（T4/L4/A100/H100 默认 `torch 2.1.1+cu118` 对齐 `pip_constraints.txt`，Blackwell `G4` 自动切 `cu128+`），在本地 SSD 创建 Python 3.10 `uv` 虚拟环境；
-- `colab/sync_drive_b.sh`：通过账户 B 的 `rclone.conf`（配额 100% 计入账户 B）执行 `pull-dataset`（拉取 `datasets_pack/*.tar` → SHA256 校验 → 解压 → 0 断链验证）、`pull-resume`、`push-output`（目标 `gdrive_b:DehazeBench/output/<run_name>/`）、`cleanup-remote-resume` 与 `push-code`；
-- `colab/colab_train_runner.py`：Colab 远端总控器，内置后台定时异步回传线程与 `finally` 退出兜底同步，并在正常完成后清理 Drive 端 `resume/` 中间续训文件；
-- `colab/run_local_a100.sh`：Mac 端一键启动器，通过 `trap EXIT` 保证无论训练成功、报错或中断，都会自动执行 `colab stop` 释放 GPU，杜绝计算单元浪费。
+- `colab/setup_env.sh`：自动检测 GPU 架构（T4/L4/A100/H100 默认 `modern_cu124` `torch==2.5.1+cu124`，通过临时 constraints 锁定 `torch`/`torchvision`/`numpy==1.26.4` 防止下游 `pyiqa==0.1.16` 重复下载覆盖；Blackwell `G4` 自动切 `cu128+`；可选 `TORCH_PROFILE=legacy_cu118` 对齐 `d533`），已补齐上游 `loralib` 隐藏依赖 `ipython` 及 `pandas`，在本地 SSD 创建 Python 3.10 `uv` 虚拟环境（~1.5 min）；
+- `colab/sync_drive_b.sh`：通过账户 B 的 `rclone.conf`（配额 100% 计入账户 B）执行：
+  - `pull-dataset`（拉取 `datasets_pack/*.tar` → SHA256 校验 → 解压 → `readable_files=24852, broken_symlinks=0` 验证，Colab 内网 ~2.5 min）；
+  - `pull-resume`（断点续训恢复）；
+  - `push-output-fast`（训练中后台轻量同步：日志/CSV/曲线/权重/滚动 `resume/`，跳过海量散装样图 PNG 并加 `--tpslimit 8` 避免 Drive API 限流）；
+  - `push-output`（结束兜底全量同步：将 `val_samples/`、`samples/` 打包为单文件 `.tar` 后推送至 `gdrive_b:DehazeBench/output/<run_name>/`）；
+  - `cleanup-remote-resume`（训练正常完成生成 `DONE.json` 后自动清除 Drive 端 `resume/` 与冗余多分支中间权重）；
+  - `push-code`（打包单文件 `DehazeBench_code_latest.tar.gz` + `VERSION.txt` 上传至 `gdrive_b:DehazeBench/code/`，约 5s；另保留 `push-code-loose`）；
+- `colab/colab_train_runner.py`：Colab 远端总控器，内置后台定时 `push-output-fast` 线程；退出 `finally` 时先终止在途后台同步避免与清理竞争，再执行完整 `push-output` 及 `cleanup-remote-resume`；
+- `colab/run_local_a100.sh`：Mac 端一键 CLI 启动器，通过 `trap EXIT` 保证无论训练成功、报错或中断，都会自动执行 `colab stop` 释放 GPU，杜绝计算单元浪费；
+- `colab/BiLaLoRA_Colab_A100.ipynb`：Web UI 一键 Notebook（当 `google-colab-cli` 在 A100/L4/G4/H100 分配遭遇已知 ~30.5s `POST /tun/m/assign` HTTP 503 网关超时时，可直接在浏览器 Colab 打开运行，含 `AUTO_STOP_RUNTIME=True` 结束后自动 `runtime.unassign()` 停机）。
+
+- **端到端验证记录（2026-12-07）**：已在 Colab `Tesla T4`（`torch=2.5.1+cu124, numpy=1.26.4, cv2=4.11.0`）完整跑通 4 阶段冒烟测试（`exit 0`）：`push-code`（5s）、`pull-dataset` SHA256 全部 `OK`（24,852 文件 / 0 断链）、Stage 1 在线合雾训练（`l1: 0.558→0.411`）、Reparam 数值等价（**`max_abs_diff=2.086e-06`**）、Stage 2 双层 LoRA 搜索 + Top-3 微调（`LoRA_{best,final}.pth` 双键 `nas_lora_config==lora_config`）、3 组权重 `final_eval`、Drive B 同步与远端 `resume/` 自动清理以及 `colab stop` 自动释放（累计仅消耗 `0.95 CU`）。
 
 ```bash
 # 快速冒烟测试

@@ -35,9 +35,9 @@ if [[ "${TORCH_PROFILE}" == "auto" ]]; then
   if [[ "${MAJOR}" -ge 10 ]]; then
     TORCH_PROFILE="blackwell_cu128"
   else
-    # T4 (7.5), A100 (8.0), L4 (8.9), H100 (9.0): cu124 is fast & compatible with modern Colab drivers
+    # T4 (7.5), A100 (8.0), L4 (8.9), H100 (9.0): cu124 is fast, native bf16/TF32, compatible with pyiqa==0.1.16.
     # Override with TORCH_PROFILE=legacy_cu118 to match d533 pip_constraints.txt torch==2.1.1+cu118 exactly.
-    TORCH_PROFILE="legacy_cu118"
+    TORCH_PROFILE="modern_cu124"
   fi
 fi
 echo "[setup] PyTorch profile: ${TORCH_PROFILE}"
@@ -50,24 +50,25 @@ PY="${VENV_DIR}/bin/python"
 if [[ -f "${VENV_DIR}/.deps_${INSTALL_EXTRAS}_${TORCH_PROFILE}_ok" && "${FORCE_REINSTALL:-0}" != "1" ]]; then
   echo "[setup] Dependencies already installed (${INSTALL_EXTRAS}/${TORCH_PROFILE}); skipping pip install."
 else
+  CONSTRAINTS_FILE="/tmp/dehaze_constraints_${TORCH_PROFILE}.txt"
   case "${TORCH_PROFILE}" in
     legacy_cu118)
       uv pip install --python "${PY}" \
         --index-url https://download.pytorch.org/whl/cu118 \
         torch==2.1.1+cu118 torchvision==0.16.1+cu118 torchaudio==2.1.1+cu118 triton==2.1.0
-      uv pip install --python "${PY}" "numpy==1.26.4"
+      printf 'torch==2.1.1+cu118\ntorchvision==0.16.1+cu118\ntorchaudio==2.1.1+cu118\nnumpy==1.26.4\n' > "${CONSTRAINTS_FILE}"
       ;;
     modern_cu124)
       uv pip install --python "${PY}" \
         --index-url https://download.pytorch.org/whl/cu124 \
-        torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1
-      uv pip install --python "${PY}" "numpy==1.26.4"
+        torch==2.5.1+cu124 torchvision==0.20.1+cu124 torchaudio==2.5.1+cu124
+      printf 'torch==2.5.1+cu124\ntorchvision==0.20.1+cu124\ntorchaudio==2.5.1+cu124\nnumpy==1.26.4\n' > "${CONSTRAINTS_FILE}"
       ;;
     blackwell_cu128)
       uv pip install --python "${PY}" \
         --index-url https://download.pytorch.org/whl/cu128 \
         torch torchvision torchaudio
-      uv pip install --python "${PY}" "numpy>=1.26.4,<2.0"
+      "${PY}" -c "import torch, torchvision; print(f'torch=={torch.__version__}\ntorchvision=={torchvision.__version__}\nnumpy>=1.26.4,<2.0')" > "${CONSTRAINTS_FILE}"
       ;;
     *)
       echo "[setup] Unknown TORCH_PROFILE=${TORCH_PROFILE}" >&2
@@ -76,8 +77,9 @@ else
   esac
 
   BASE_PKGS=(
+    "numpy==1.26.4"
     einops==0.8.2
-    opencv-python-headless
+    "opencv-python-headless<4.12"
     pillow
     scipy
     scikit-image
@@ -88,6 +90,9 @@ else
     ftfy
     regex
     packaging
+    "setuptools<81"
+    ipython
+    pandas
     pyiqa==0.1.16
     lpips==0.1.4
     timm==1.0.30
@@ -110,15 +115,24 @@ else
       gdown
     )
   fi
-  uv pip install --python "${PY}" "${BASE_PKGS[@]}"
+  # Pin installed torch/torchvision/numpy so downstream packages never overwrite the CUDA wheel
+  uv pip install --python "${PY}" \
+    --extra-index-url "https://download.pytorch.org/whl/${TORCH_PROFILE##*_}" \
+    --index-strategy unsafe-best-match \
+    -c "${CONSTRAINTS_FILE}" \
+    "${BASE_PKGS[@]}"
+  rm -f "${CONSTRAINTS_FILE}"
   touch "${VENV_DIR}/.deps_${INSTALL_EXTRAS}_${TORCH_PROFILE}_ok"
 fi
 
 "${PY}" - << 'PYEOF'
-import torch, cv2, clip, einops
+import torch, numpy, cv2, clip, einops
+gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "none"
+if torch.cuda.is_available():
+    _ = (torch.randn(4, 4, device="cuda") @ torch.randn(4, 4, device="cuda")).item() if False else float((torch.ones(2, 2, device="cuda") @ torch.ones(2, 2, device="cuda")).sum().cpu())
 print(
     f"[setup] OK: torch={torch.__version__} cuda={torch.version.cuda} "
-    f"avail={torch.cuda.is_available()} "
-    f"gpu={torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'none'}"
+    f"numpy={numpy.__version__} cv2={cv2.__version__} "
+    f"avail={torch.cuda.is_available()} gpu={gpu}"
 )
 PYEOF

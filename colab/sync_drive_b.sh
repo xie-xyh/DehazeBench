@@ -90,6 +90,28 @@ case "${CMD}" in
       --stats 15s || true
     ;;
 
+  push-output-fast)
+    # Periodic background sync: pushes logs, CSVs, curves, metrics, weights & rolling resume checkpoints
+    # (skips bulk sample PNG directories during active training to avoid Drive API small-file throttling).
+    ensure_rclone
+    RUN_NAME="${1:?Usage: $0 push-output-fast <run_name> [local_dir]}"
+    SRC_DIR="${2:-${LOCAL_REPO}/outputs/${RUN_NAME}}"
+    if [[ ! -d "${SRC_DIR}" ]]; then
+      exit 0
+    fi
+    rclone copy "${SRC_DIR}" "${RCLONE_REMOTE}/output/${RUN_NAME}" \
+      --config "${RCLONE_CONF}" \
+      --exclude "*.tmp" \
+      --exclude "**/val_samples/**" \
+      --exclude "**/samples/**" \
+      --transfers 4 \
+      --tpslimit 8 \
+      --tpslimit-burst 8 \
+      --drive-chunk-size 64M \
+      --retries 3 \
+      --stats 30s
+    ;;
+
   push-output)
     ensure_rclone
     RUN_NAME="${1:?Usage: $0 push-output <run_name> [local_dir]}"
@@ -99,10 +121,23 @@ case "${CMD}" in
       exit 0
     fi
     echo "[sync] Pushing ${SRC_DIR} -> ${RCLONE_REMOTE}/output/${RUN_NAME} (quota: Account B) ..."
+    # Pack large visual sample directories as uncompressed single .tar archives for fast Drive upload
+    for srel in "stage1_base/val_samples" "stage2_lora/val_samples" "final_eval/samples"; do
+      sdir="${SRC_DIR}/${srel}"
+      if [[ -d "${sdir}" ]] && [[ -n "$(ls -A "${sdir}" 2>/dev/null)" ]]; then
+        tfile="${SRC_DIR}/${srel}.tar"
+        tar -cf "${tfile}.tmp" -C "$(dirname "${sdir}")" "$(basename "${sdir}")"
+        mv -f "${tfile}.tmp" "${tfile}"
+      fi
+    done
     rclone copy "${SRC_DIR}" "${RCLONE_REMOTE}/output/${RUN_NAME}" \
       --config "${RCLONE_CONF}" \
       --exclude "*.tmp" \
+      --exclude "**/val_samples/**" \
+      --exclude "**/samples/**" \
       --transfers 4 \
+      --tpslimit 8 \
+      --tpslimit-burst 8 \
       --drive-chunk-size 64M \
       --retries 8 \
       --stats 20s
@@ -115,7 +150,7 @@ case "${CMD}" in
     rclone purge "${RCLONE_REMOTE}/output/${RUN_NAME}/resume" \
       --config "${RCLONE_CONF}" 2>/dev/null || true
     # Also prune redundant raw multi-branch Stage-1 training weights if final Base.pth exists
-    for fn in base_train_best_raw.pth base_train_final_ema.pth; do
+    for fn in base_train_best_raw.pth base_train_best_ema.pth base_train_final_ema.pth base_train_final_raw.pth; do
       rclone deletefile "${RCLONE_REMOTE}/output/${RUN_NAME}/stage1_base/weights/${fn}" \
         --config "${RCLONE_CONF}" 2>/dev/null || true
     done
@@ -124,8 +159,35 @@ case "${CMD}" in
 
   push-code)
     ensure_rclone
-    echo "[sync] Mirroring source code ${LOCAL_REPO} -> ${RCLONE_REMOTE}/code ..."
-    rclone sync "${LOCAL_REPO}" "${RCLONE_REMOTE}/code" \
+    GIT_SHA="$(git -C "${LOCAL_REPO}" rev-parse --short HEAD 2>/dev/null || echo 'nogit')"
+    TMP_TAR="/tmp/DehazeBench_code_${GIT_SHA}.tar.gz"
+    echo "[sync] Packing clean code snapshot -> ${TMP_TAR} ..."
+    tar -czf "${TMP_TAR}" -C "$(dirname "${LOCAL_REPO}")" \
+      --exclude="$(basename "${LOCAL_REPO}")/.git" \
+      --exclude="$(basename "${LOCAL_REPO}")/datasets" \
+      --exclude="$(basename "${LOCAL_REPO}")/outputs" \
+      --exclude="$(basename "${LOCAL_REPO}")/checkpoints" \
+      --exclude="$(basename "${LOCAL_REPO}")/.venv*" \
+      --exclude="__pycache__" \
+      --exclude="*.pth" \
+      --exclude="*.pt" \
+      "$(basename "${LOCAL_REPO}")"
+    echo "[sync] Uploading single code archive -> ${RCLONE_REMOTE}/code/DehazeBench_code_latest.tar.gz (sha=${GIT_SHA}) ..."
+    rclone copyto "${TMP_TAR}" "${RCLONE_REMOTE}/code/DehazeBench_code_latest.tar.gz" \
+      --config "${RCLONE_CONF}" \
+      --retries 5 \
+      --stats 15s
+    printf '%s  %s\n' "${GIT_SHA}" "$(date -Is)" > /tmp/DehazeBench_code_version.txt
+    rclone copyto /tmp/DehazeBench_code_version.txt "${RCLONE_REMOTE}/code/VERSION.txt" \
+      --config "${RCLONE_CONF}" \
+      --retries 5
+    rm -f "${TMP_TAR}" /tmp/DehazeBench_code_version.txt
+    ;;
+
+  push-code-loose)
+    ensure_rclone
+    echo "[sync] Mirroring loose source files ${LOCAL_REPO} -> ${RCLONE_REMOTE}/code/src ..."
+    rclone sync "${LOCAL_REPO}" "${RCLONE_REMOTE}/code/src" \
       --config "${RCLONE_CONF}" \
       --exclude "/.git/**" \
       --exclude "/datasets/**" \
@@ -135,7 +197,8 @@ case "${CMD}" in
       --exclude "**/__pycache__/**" \
       --exclude "**/*.pth" \
       --exclude "**/*.pt" \
-      --transfers 8 \
+      --transfers 4 \
+      --tpslimit 6 \
       --fast-list \
       --stats 15s
     ;;
@@ -145,9 +208,11 @@ case "${CMD}" in
 Usage: ./colab/sync_drive_b.sh <command> [args...]
   pull-dataset [subsets...]          Pull & verify SHA256 & extract MaritimeHazeV2 to local SSD
   pull-resume <run_name> [dir]       Restore prior run artifacts/resume checkpoints from Drive B output/
-  push-output <run_name> [dir]       Sync logs/CSVs/plots/val_samples/checkpoints to Drive B output/<run>/
+  push-output-fast <run_name> [dir]  Fast periodic sync (logs/CSVs/curves/weights/resume, skips sample PNGs)
+  push-output <run_name> [dir]       Final sync (bundles sample PNG dirs into .tar + syncs all outputs)
   cleanup-remote-resume <run_name>   Delete intermediate resume/ checkpoints on Drive B after completion
-  push-code                          Mirror clean DehazeBench code to Drive B code/
+  push-code                          Upload clean single code archive DehazeBench_code_latest.tar.gz to Drive B
+  push-code-loose                    Mirror loose source files to Drive B code/src/ (slower under Drive rate limit)
 USAGE
     ;;
 esac

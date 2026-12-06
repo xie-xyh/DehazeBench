@@ -168,18 +168,21 @@ def main() -> None:
 
     stop_evt = threading.Event()
     sync_lock = threading.Lock()
+    active_bg_proc: dict[str, subprocess.Popen | None] = {"p": None}
 
     def _bg_sync() -> None:
         while not stop_evt.wait(max(30, args.sync_interval)):
             if sync_lock.acquire(blocking=False):
                 try:
                     print(f"\n[runner] Periodic sync -> {args.rclone_remote}/output/{args.run_name} ...", flush=True)
-                    subprocess.run(
-                        ["bash", sync_sh, "push-output", args.run_name, str(out_dir)],
+                    p = subprocess.Popen(
+                        ["bash", sync_sh, "push-output-fast", args.run_name, str(out_dir)],
                         env=env,
-                        check=False,
                     )
+                    active_bg_proc["p"] = p
+                    p.wait()
                 finally:
+                    active_bg_proc["p"] = None
                     sync_lock.release()
 
     th = threading.Thread(target=_bg_sync, daemon=True)
@@ -190,6 +193,14 @@ def main() -> None:
         train_rc = run_stream(t_cmd, cwd=str(local_repo / "repos" / "01_2026_BiLaLoRA"), env=env)
     finally:
         stop_evt.set()
+        bg_p = active_bg_proc.get("p")
+        if bg_p is not None and bg_p.poll() is None:
+            print("\n[runner] Stopping in-flight periodic sync before clean final sync...", flush=True)
+            bg_p.terminate()
+            try:
+                bg_p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                bg_p.kill()
         th.join(timeout=10)
         with sync_lock:
             print(f"\n[runner] Final sync -> {args.rclone_remote}/output/{args.run_name} ...", flush=True)
