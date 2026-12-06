@@ -207,6 +207,7 @@
 | `OWH/` | `/home/xieyuhang/Learn/BasicSR/datasets/OWH` | `Mixed`（train 24,381 / test 2,711）、`Mist`、`Moderate`、`Dense`、`Unpaired`、`real-test`（500） |
 | `OWI/` | `/home/xieyuhang/Learn/BasicSR/datasets/OWI` | `train`（1,858）、`val`、`pseudo_bila_base`（水面真实域适配池） |
 | `MaritimeHaze/` | `/home/xieyuhang/Learn/BasicSR/datasets/MaritimeHaze` | `train`（12,800）、`val`（1,600）、`test`（1,600）、`real_test`（2,000） |
+| `MaritimeHazeV2/` | `/home/xieyuhang/Learn/BasicSR/datasets/MaritimeHazeV2` | `synthetic/train`（4,635 GT+16bit 深度，用于在线合雾）、`val_fast200`（200）、`val`（584）、`test`（583）；`real_hazy`（train 356 / val 47 / test 47）；跨机去重打包见百度网盘 `/DehazeBench_datasets/MaritimeHazeV2_pack/`（5.81 GiB，24,852 逻辑文件，0 断链） |
 
 > 注意：请勿覆盖或改动软链接指向 `/home/xieyuhang/Learn/BasicSR/datasets/` 的源数据目录。
 
@@ -243,7 +244,7 @@
 - 已按项目 SVIP 建议设置 `max_parallel=10`、`max_download_load=2`、`cache_size=256KB`，下载不限速；普通 `baidupcs download` 会自动使用这些配置。2026-12-02 同一测试文件的下载耗时由约 28 秒降至约 3.6 秒。
 - 本次 `DehazeBench` 搭建已在网盘中整理保存以下目录以便复现或跨机同步：
   - `/DehazeBench_weights/`（含 `01_BiLaLoRA`、`02_StarIR`、`05_MBTaylorFormerV2`、`06_WDMamba`、`07_ASTv2`、`08_DEANet`、`09_ConvIR` 官方分享转存）
-  - `/DehazeBench_datasets/`（含 `StarIR_Dehazing`、`Haze4K`、`Real_Data`、`OTS`、`RTTS`、`URHI`、`RIDCP500`、`BeDDE`、`NHR_3R`、`IHAZE`）
+  - `/DehazeBench_datasets/`（含 `StarIR_Dehazing`、`Haze4K`、`Real_Data`、`OTS`、`RTTS`、`URHI`、`RIDCP500`、`BeDDE`、`NHR_3R`、`IHAZE`、`MaritimeHazeV2_pack`）
   - `/数据集/`（含原有 `SOTS-Test.zip`、`Dense-Haze.zip`、`NH-HAZE.zip`、`ITS-Train/`、`RESIDE.zip`）
 
 ### 7.2 d533 网络与镜像使用说明
@@ -303,3 +304,48 @@ taskset -c 0-7,12-31 python scripts/zeroshot_eval/run_benchmark.py \
   - `tables/`：5 套完整汇总表（`.md` / `.csv`）；
   - `figures/`：5 张核心定量分析图（`.png`）；
   - `plates` → `../../outputs/zeroshot_benchmark/visuals/plates`（相对软链接，指向全部 52 张高清对比图板，已 `.gitignore`）。
+
+---
+
+## 9. MaritimeHazeV2 在线合雾复训与 Colab A↔B 流水线
+
+为与 `BasicSR` 实验 `020a`（`train_MaritimeSFNet_020a_M6online_CR_MHv2_100k_B8G2.yml`）在 **完全一致的数据分布** 下做公平对比，已将 `020a` 的零依赖在线合雾引擎抽离为全仓库共享模块，并构建了「账户 A（Colab GPU 算力）↔ 账户 B（Google Drive 存储）」自动化训练流水线。
+
+### 9.1 共享在线合雾模块（`scripts/maritime_synth/`）
+
+- `maritime_haze_synth.py`：完整同步自 `BasicSR/basicsr/data/maritime_haze_synth.py`（仅依赖 `cv2`/`numpy`，零 BasicSR 依赖）；
+- `real_haze_priors.json`（88 KB）：同步自 `BasicSR/research/data_maritime_haze_synthesis/real_haze_priors.json`（1,045 条真实海雾大气光经验先验）；
+- `dataset.py`：提供全仓库通用的 `OnlineMaritimeHazePairDataset`（严格复刻 `M6_maritime_wide_online` 与 `DEFAULT_020A_SYNTH_KWARGS`：`regime_probs=[0.05,0.20,0.32,0.25,0.18]`、`identity_prob=0.45`、`dark_airlight=0.15`、`neutral_airlight=0.20`、`pre_gamma=0.35`、`mtf_twoscale=0.45`、`mtf_onescale=0.20`、`max_noise_sigma=0.022`、`min_jpeg_q=38`、`resize_short=[512,768]`、`max_synth_long_side=1600`、`use_hflip=True`、`use_rot=False`）、`PairedMaritimeEvalDataset`（全图确定性评测）与 `UnpairedRealHazyDataset`（递归加载 `real_hazy/{train,val,test}`）。
+
+### 9.2 `01_2026_BiLaLoRA` 在线合雾训练脚本（A100 调优，不改动原脚本）
+
+新增脚本：`repos/01_2026_BiLaLoRA/train_maritime_online.py`（支持 `--stage all|base|reparam|lora|eval` 与 `--resume auto`）。
+
+- **完整三阶段流程（忠实于 CVPR 2026 BiLaLoRA 原方法）**：
+  1. **Stage 1 (`base`)**：从零训练 `DEANet(base_dim=32)`，保持官方 CLIP 输入归一化与 `L1Loss`，接入 `M6_maritime_wide_online` 在线合雾；
+  2. **Reparam (`reparam`)**：设备无关的多分支 `DEConv → 单 Conv2d` 重参数化（修复原 `Reparam.py` 的 `torch.cuda.FloatTensor` 硬编码，自动校验 `DEANet` 与 `Backbonecs` 数值等价性）；
+  3. **Stage 2 (`lora`)**：在 `MaritimeHazeV2/real_hazy/train`（356 张，50/50 拆分双层搜索）上执行 `r=8, lora_alpha=16, top_k=3` 双层架构搜索与定向 CLIP 微调（修复原 `BiLaLoRA_Train.py` 参数名过滤 `'alpha' not in str(p)` 的 Bug 并移除未使用的 `RN101` 加载）；
+  4. **Final Eval (`eval`)**：自动在 `synthetic/val`（584）、`synthetic/test`（583）、`real_hazy/val`（47）、`real_hazy/test`（47）上评测 `Base.pth`、`Base+LoRA_best.pth`、`Base+LoRA_final.pth`，生成逐图 CSV、`final_summary.json`、loss/PSNR 曲线图与对比样图。
+- **A100 预调超参（与 `020a` 对齐）**：
+  - Stage 1：`crop_size=512`、`batch_size=16`、`stage1_iters=60000`（可设 `100000` 完全对齐 `020a`）、`Adam(lr=2e-4 -> 1e-6, warmup=500, cosine)`、`EMA=0.999`、`grad_clip=1.0`、`AMP bf16 + TF32`、全图反射填充/羽化分块验证（修复原 `TestDataset` 随机 `224` 裁切评测问题）；
+  - Stage 2：`lora_epochs=30`（5 ep 双层搜索 + 25 ep Top-3 微调）、`lora_batch_size=24`、`lora_crop_size=256`、`lora_lr=2e-5 -> 5e-6`、`alpha_lr=3e-4`；
+  - 权重兼容：同时写入 `lora_config` 与 `nas_lora_config` 两个键，可直接被 `BiLaLoRA_Eval.py`、`BiLaLoRA_Test.py` 与 `scripts/zeroshot_eval/infer_worker.py` 加载。
+- **中间续训产物自动清理**：训练期间滚动保存 `resume/{stage1,stage2}_resume_latest.pth` 支持断连自动续训；加 `--cleanup_resume_on_finish` 后，全流程正常结束（生成 `DONE.json`）会自动删除 `resume/` 与冗余多分支中间权重，仅保留最终 `Base.pth`、`LoRA_best.pth`、`LoRA_final.pth` 以及日志、loss CSV、验证数据、曲线与样图。
+
+### 9.3 Colab 账户 A ↔ Drive 账户 B 自动化流水线（`colab/`）
+
+- `colab/setup_env.sh`：自动检测 GPU 架构（T4/L4/A100/H100 默认 `torch 2.1.1+cu118` 对齐 `pip_constraints.txt`，Blackwell `G4` 自动切 `cu128+`），在本地 SSD 创建 Python 3.10 `uv` 虚拟环境；
+- `colab/sync_drive_b.sh`：通过账户 B 的 `rclone.conf`（配额 100% 计入账户 B）执行 `pull-dataset`（拉取 `datasets_pack/*.tar` → SHA256 校验 → 解压 → 0 断链验证）、`pull-resume`、`push-output`（目标 `gdrive_b:DehazeBench/output/<run_name>/`）、`cleanup-remote-resume` 与 `push-code`；
+- `colab/colab_train_runner.py`：Colab 远端总控器，内置后台定时异步回传线程与 `finally` 退出兜底同步，并在正常完成后清理 Drive 端 `resume/` 中间续训文件；
+- `colab/run_local_a100.sh`：Mac 端一键启动器，通过 `trap EXIT` 保证无论训练成功、报错或中断，都会自动执行 `colab stop` 释放 GPU，杜绝计算单元浪费。
+
+```bash
+# 快速冒烟测试
+./colab/run_local_a100.sh smoke_bilalora \
+  --stage1-iters 20 --val-freq 20 --val-max-samples 4 \
+  --lora-epochs 2 --lora-search-epochs 1 --eval-max-samples 4 --no-eval-pyiqa
+
+# 正式 A100 训练（产物自动同步至 gdrive_b:DehazeBench/output/<run_name>/）
+./colab/run_local_a100.sh 01_2026_BiLaLoRA_MHv2_M6online_A100 \
+  --stage1-iters 60000 --batch-size 16 --crop-size 512
+```
