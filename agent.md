@@ -293,3 +293,13 @@ taskset -c 0-7,12-31 python scripts/zeroshot_eval/run_benchmark.py \
   - `MaritimeHaze-test (1,600)`：`Hazy 15.96 dB` | 最优 PSNR/SSIM：`WDMamba 19.61 / 0.8858`、`StarIR 18.97 / 0.8775`、`CORUN 18.88`、`DEA-Net 18.87`（域内参考 `019b = 28.08 / 0.9545`）。
   - `OWH real-test (500)`：`Hazy FADE 4.372 / MUSIQ 53.24` | `BiLaLoRA 0.855 / 60.99`、`CORUN 1.144 / 63.88`、`CoA 1.168 / 52.52 (NIQE 4.705)`。
   - `MaritimeHaze real_test (2,000)`：`Hazy FADE 4.023 / MUSIQ 47.70` | `BiLaLoRA 0.971 / 58.03`、`CORUN 1.307 / 64.07 (MANIQA 0.4125, CLIP-IQA 0.5655)`、`CoA 1.380 / 49.89 (NIQE 5.111)`。
+
+### 8.4 研究目录归档（`research/`）
+
+参照 `BasicSR` 的 `research/<编号>_<主题>/` 约定，本仓库自 `01` 起沉淀可版本化的实验报告、分析与轻量图表：
+- `research/01_zeroshot_maritime_benchmark/`：
+  - `README.md`：全 10 模型 × 6 划分（6,811 图）零样本海事基准完整研究报告；
+  - `training_gap_analysis.md`：10 个代码库训练源码/数据/配置深度对比、现场因果消融（`BiLaLoRA Base` vs `+LoRA`、`CoA Student` vs `EMA_r`、`DEA-Net/ConvIR` 跨权重）及 `MaritimeHaze` 合成/真实效果根因分析与 P0–P3 路线图；
+  - `tables/`：5 套完整汇总表（`.md` / `.csv`）；
+  - `figures/`：5 张核心定量分析图（`.png`）；
+  - `plates` → `../../outputs/zeroshot_benchmark/visuals/plates`（相对软链接，指向全部 52 张高清对比图板，已 `.gitignore`）。

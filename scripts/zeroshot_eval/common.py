@@ -107,7 +107,7 @@ ARMS: List[dict] = [
         "year": 2026,
         "venue": "CVPR 2026",
         "category": "Real-World",
-        "ckpt_label": "Base+LoRA (r=4)",
+        "ckpt_label": "Base+LoRA (r=8)",
         "cwd": str(REPOS_DIR / "01_2026_BiLaLoRA"),
         "pythonpath": ".",
         "precision": "strict_fp32",

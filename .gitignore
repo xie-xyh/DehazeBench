@@ -54,3 +54,6 @@ dist/
 .DS_Store
 *.swp
 *.log
+
+# Large visual plate symlink pointing into /outputs/
+research/01_zeroshot_maritime_benchmark/plates
