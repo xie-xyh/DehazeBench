@@ -123,6 +123,178 @@ def append_csv(path: Path, row: Dict[str, object], fieldnames: List[str]) -> Non
         w.writerow(row)
 
 
+def trim_csv_after_step(path: Path, step_col: str, max_step: int, logger: logging.Logger) -> None:
+    """Remove trailing CSV rows with step > max_step so resumed runs keep clean monotonic logs."""
+    if not path.exists() or path.stat().st_size == 0:
+        return
+    with open(path, "r", newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        fieldnames = reader.fieldnames
+        if not fieldnames or step_col not in fieldnames:
+            return
+        rows = list(reader)
+    kept = []
+    dropped = 0
+    for r in rows:
+        try:
+            sv = int(float(r[step_col]))
+        except (TypeError, ValueError):
+            kept.append(r)
+            continue
+        if sv <= max_step:
+            kept.append(r)
+        else:
+            dropped += 1
+    if dropped > 0:
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        with open(tmp, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=fieldnames)
+            w.writeheader()
+            w.writerows(kept)
+        os.replace(tmp, path)
+        logger.info(f"[CSV] Trimmed {dropped} row(s) with {step_col}>{max_step} from {path.name}")
+
+
+class SwanLabTracker:
+    """Optional fault-tolerant SwanLab experiment logger (supports resume ID + CSV backfill)."""
+
+    def __init__(self, args: argparse.Namespace, out_dir: Path, config: Dict[str, object], logger: logging.Logger) -> None:
+        self.logger = logger
+        self.enabled = bool(getattr(args, "swanlab", False)) and getattr(args, "swanlab_mode", "online") != "disabled"
+        self._swanlab = None
+        self.run = None
+        self.resumed_existing = False
+        self.run_id_file = out_dir / "swanlab_run_id.txt"
+        if not self.enabled:
+            return
+
+        import swanlab  # lazy import so runs without --swanlab have zero dependency
+
+        self._swanlab = swanlab
+        exp_name = args.swanlab_name.strip() if getattr(args, "swanlab_name", "").strip() else out_dir.name
+        tags = [t.strip() for t in str(getattr(args, "swanlab_tags", "")).split(",") if t.strip()]
+        init_kwargs: Dict[str, object] = {
+            "project": args.swanlab_project,
+            "name": exp_name,
+            "mode": args.swanlab_mode,
+            "config": config,
+            "log_dir": str(out_dir / "swanlog"),
+        }
+        if tags:
+            init_kwargs["tags"] = tags
+        if getattr(args, "swanlab_workspace", "").strip():
+            init_kwargs["workspace"] = args.swanlab_workspace.strip()
+        if getattr(args, "swanlab_description", "").strip():
+            init_kwargs["description"] = args.swanlab_description.strip()
+
+        resume_id = getattr(args, "swanlab_resume_id", "").strip()
+        if not resume_id and args.resume != "none" and self.run_id_file.is_file():
+            resume_id = self.run_id_file.read_text(encoding="utf-8").strip()
+        if resume_id:
+            init_kwargs["resume"] = "must"
+            init_kwargs["id"] = resume_id
+            self.resumed_existing = True
+
+        self.run = swanlab.init(**init_kwargs)
+        rid = getattr(self.run, "id", "") or ""
+        if rid:
+            self.run_id_file.write_text(str(rid) + "\n", encoding="utf-8")
+        public_info = getattr(self.run, "public", None)
+        cloud_url = ""
+        if public_info is not None:
+            cloud_obj = getattr(public_info, "cloud", None)
+            if cloud_obj is not None:
+                cloud_url = getattr(cloud_obj, "experiment_url", "") or ""
+        url_str = f" | url={cloud_url}" if cloud_url else ""
+        logger.info(
+            f"[SwanLab] Initialized project={args.swanlab_project} name={exp_name} "
+            f"mode={args.swanlab_mode} id={rid} resumed={self.resumed_existing}{url_str}"
+        )
+
+    def log(self, data: Dict[str, object], step: Optional[int] = None) -> None:
+        if not self.enabled or self._swanlab is None or not data:
+            return
+        try:
+            if step is not None:
+                self._swanlab.log(data, step=int(step))
+            else:
+                self._swanlab.log(data)
+        except Exception as e:
+            self.logger.warning(f"[SwanLab] log(step={step}) skipped due to error: {e}")
+
+    def log_images(self, key: str, img_paths: List[Path], step: Optional[int] = None, max_items: int = 4) -> None:
+        if not self.enabled or self._swanlab is None:
+            return
+        imgs = []
+        for p in img_paths[:max_items]:
+            if p.is_file():
+                imgs.append(self._swanlab.Image(str(p), caption=p.stem))
+        if not imgs:
+            return
+        payload: Dict[str, object] = {key: imgs if len(imgs) > 1 else imgs[0]}
+        self.log(payload, step=step)
+
+    def backfill_stage1_csv(self, loss_csv: Path, val_csv: Path, max_step: int) -> None:
+        """Replay prior Stage-1 CSV history into a newly created SwanLab run in monotonic step order."""
+        if not self.enabled or self.resumed_existing or max_step <= 0:
+            return
+        by_step: Dict[int, Dict[str, float]] = {}
+        if loss_csv.is_file():
+            with open(loss_csv, "r", newline="", encoding="utf-8") as f:
+                for r in csv.DictReader(f):
+                    try:
+                        s = int(float(r["step"]))
+                        if s <= 0 or s > max_step:
+                            continue
+                        d = by_step.setdefault(s, {})
+                        d["stage1/loss_l1"] = float(r["loss_l1"])
+                        d["stage1/lr"] = float(r["lr"])
+                        if r.get("sec_per_iter"):
+                            d["stage1/sec_per_iter"] = float(r["sec_per_iter"])
+                        if r.get("data_sec"):
+                            d["stage1/data_sec"] = float(r["data_sec"])
+                        if r.get("vram_gb"):
+                            d["stage1/vram_gb"] = float(r["vram_gb"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+        if val_csv.is_file():
+            with open(val_csv, "r", newline="", encoding="utf-8") as f:
+                for r in csv.DictReader(f):
+                    try:
+                        s = int(float(r["step"]))
+                        if s <= 0 or s > max_step:
+                            continue
+                        d = by_step.setdefault(s, {})
+                        d["stage1_val/psnr_raw"] = float(r["psnr_raw"])
+                        d["stage1_val/ssim_raw"] = float(r["ssim_raw"])
+                        d["stage1_val/psnr_ema"] = float(r["psnr_ema"])
+                        d["stage1_val/ssim_ema"] = float(r["ssim_ema"])
+                        d["stage1_val/best_psnr"] = float(r["best_psnr"])
+                        d["stage1_val/best_ssim"] = float(r["best_ssim"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+        if not by_step:
+            return
+        steps_sorted = sorted(by_step.keys())
+        for s in steps_sorted:
+            self.log(by_step[s], step=s)
+        self.logger.info(
+            f"[SwanLab] Backfilled {len(steps_sorted)} Stage-1 historical step(s) "
+            f"({steps_sorted[0]}..{steps_sorted[-1]}) from CSV."
+        )
+
+    def finish(self, state: str = "success", error: Optional[str] = None) -> None:
+        if not self.enabled or self._swanlab is None:
+            return
+        try:
+            if state == "crashed" and error:
+                self._swanlab.finish(state="crashed", error=error[:500])
+            else:
+                self._swanlab.finish(state=state)
+        except Exception as e:
+            self.logger.warning(f"[SwanLab] finish() warning: {e}")
+
+
 def atomic_torch_save(obj: object, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -763,7 +935,13 @@ def get_warmup_cosine_lr(step: int, total_steps: int, warmup_steps: int, start_l
     return end_lr + 0.5 * (start_lr - end_lr) * (1.0 + math.cos(math.pi * progress))
 
 
-def run_stage1_base(args: argparse.Namespace, out_dir: Path, device: torch.device, logger: logging.Logger) -> Path:
+def run_stage1_base(
+    args: argparse.Namespace,
+    out_dir: Path,
+    device: torch.device,
+    logger: logging.Logger,
+    sw: Optional[SwanLabTracker] = None,
+) -> Path:
     s1_dir = out_dir / "stage1_base"
     ckpt_dir = s1_dir / "weights"
     resume_dir = out_dir / "resume"
@@ -878,6 +1056,10 @@ def run_stage1_base(args: argparse.Namespace, out_dir: Path, device: torch.devic
                 f"[Stage1] Resumed from {rp} at step {start_step}/{args.stage1_iters} "
                 f"(best_psnr={best_psnr:.4f}, best_ssim={best_ssim:.4f}, src={best_source})"
             )
+            trim_csv_after_step(loss_csv, "step", start_step, logger)
+            trim_csv_after_step(val_csv, "step", start_step, logger)
+            if sw is not None and getattr(args, "swanlab_backfill_csv", True):
+                sw.backfill_stage1_csv(loss_csv, val_csv, start_step)
 
     if start_step >= args.stage1_iters:
         logger.info("[Stage1] Already completed target iterations; skipping training loop.")
@@ -968,6 +1150,17 @@ def run_stage1_base(args: argparse.Namespace, out_dir: Path, device: torch.devic
             if tb_writer is not None:
                 tb_writer.add_scalar("stage1/loss_l1", avg_loss, step)
                 tb_writer.add_scalar("stage1/lr", lr, step)
+            if sw is not None:
+                sw.log(
+                    {
+                        "stage1/loss_l1": avg_loss,
+                        "stage1/lr": lr,
+                        "stage1/sec_per_iter": sec_per_step,
+                        "stage1/data_sec": data_per_step,
+                        "stage1/vram_gb": mem_gb,
+                    },
+                    step=step,
+                )
             t_window = time.perf_counter()
             data_time_sum = 0.0
             loss_sum = 0.0
@@ -1049,7 +1242,25 @@ def run_stage1_base(args: argparse.Namespace, out_dir: Path, device: torch.devic
                 },
                 resume_path,
             )
-            plot_curves_stage1(loss_csv, val_csv, s1_dir / "curves_stage1.png")
+            curve_path = s1_dir / "curves_stage1.png"
+            plot_curves_stage1(loss_csv, val_csv, curve_path)
+            if sw is not None:
+                sw.log(
+                    {
+                        "stage1_val/psnr_raw": psnr_raw,
+                        "stage1_val/ssim_raw": ssim_raw,
+                        "stage1_val/psnr_ema": psnr_ema,
+                        "stage1_val/ssim_ema": ssim_ema,
+                        "stage1_val/best_psnr": best_psnr,
+                        "stage1_val/best_ssim": best_ssim,
+                    },
+                    step=step,
+                )
+                step_vis_dir = sample_dir / f"step_{step:06d}"
+                if step_vis_dir.is_dir():
+                    sw.log_images("stage1_val/samples", sorted(step_vis_dir.glob("*.png")), step=step, max_items=4)
+                if curve_path.is_file():
+                    sw.log_images("stage1_val/curves", [curve_path], step=step, max_items=1)
 
     atomic_torch_save(ema_model.state_dict(), final_ema_path)
     if tb_writer is not None:
@@ -1087,6 +1298,7 @@ def run_stage2_lora(
     out_dir: Path,
     device: torch.device,
     logger: logging.Logger,
+    sw: Optional[SwanLabTracker] = None,
 ) -> Tuple[Path, Path]:
     s2_dir = out_dir / "stage2_lora"
     ckpt_dir = s2_dir / "weights"
@@ -1366,7 +1578,31 @@ def run_stage2_lora(
             },
             resume_path,
         )
-        plot_curves_stage2(val_csv, s2_dir / "curves_stage2.png")
+        s2_curve = s2_dir / "curves_stage2.png"
+        plot_curves_stage2(val_csv, s2_curve)
+        if sw is not None:
+            s2_step = int(args.stage1_iters) + int(epoch)
+            s2_payload: Dict[str, object] = {
+                "stage2/epoch": epoch,
+                "stage2/clip_loss": avg_loss,
+                "stage2/lr": lr,
+                "stage2/syn_val_psnr": syn_psnr,
+                "stage2/syn_val_ssim": syn_ssim,
+            }
+            if "clip_dir_loss" in real_stats:
+                s2_payload["stage2/real_val_clip_loss"] = float(real_stats["clip_dir_loss"])
+            if "mean_dl1" in real_stats:
+                s2_payload["stage2/real_val_dl1"] = float(real_stats["mean_dl1"])
+            if "delta_sky_br" in real_stats:
+                s2_payload["stage2/real_val_delta_sky_br"] = float(real_stats["delta_sky_br"])
+            for gname, gval in gates.items():
+                s2_payload[f"stage2_gates/{gname}"] = float(gval["gate"])
+            sw.log(s2_payload, step=s2_step)
+            ep_vis_dir = sample_dir / f"epoch_{epoch:02d}"
+            if save_vis and ep_vis_dir.is_dir():
+                sw.log_images("stage2/samples", sorted(ep_vis_dir.glob("*.png")), step=s2_step, max_items=4)
+            if s2_curve.is_file():
+                sw.log_images("stage2/curves", [s2_curve], step=s2_step, max_items=1)
 
     atomic_torch_save(ckpt_payload, final_lora_path)
     logger.info(f"[Stage2] Finished! Best={best_lora_path}, Final={final_lora_path}")
@@ -1384,6 +1620,7 @@ def run_final_eval(
     out_dir: Path,
     device: torch.device,
     logger: logging.Logger,
+    sw: Optional[SwanLabTracker] = None,
 ) -> Dict[str, object]:
     eval_dir = out_dir / "final_eval"
     eval_dir.mkdir(parents=True, exist_ok=True)
@@ -1466,6 +1703,20 @@ def run_final_eval(
     sum_path = eval_dir / "final_summary.json"
     sum_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     logger.info(f"[Eval] Summary written -> {sum_path}")
+    if sw is not None:
+        eval_step = int(args.stage1_iters) + int(args.lora_epochs) + 1
+        flat_metrics: Dict[str, object] = {}
+        for arm_name, arm_dict in summary.get("arms", {}).items():
+            if not isinstance(arm_dict, dict):
+                continue
+            for sp_name, sp_dict in arm_dict.items():
+                if not isinstance(sp_dict, dict):
+                    continue
+                for mk, mv in sp_dict.items():
+                    if isinstance(mv, (int, float)) and mk != "n":
+                        flat_metrics[f"final_eval/{arm_name}/{sp_name}_{mk}"] = float(mv)
+        if flat_metrics:
+            sw.log(flat_metrics, step=eval_step)
     return summary
 
 
@@ -1531,6 +1782,19 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--eval_max_samples", type=int, default=None)
     ap.add_argument("--eval_pyiqa", action="store_true", default=True)
     ap.add_argument("--no_eval_pyiqa", action="store_false", dest="eval_pyiqa")
+
+    # SwanLab experiment tracking (optional, opt-in)
+    ap.add_argument("--swanlab", action="store_true", default=False, help="Enable SwanLab cloud/local tracking")
+    ap.add_argument("--swanlab_project", type=str, default="dehaze")
+    ap.add_argument("--swanlab_name", type=str, default="", help="Defaults to out_dir basename")
+    ap.add_argument("--swanlab_mode", choices=["online", "offline", "local", "disabled"], default="online")
+    ap.add_argument("--swanlab_workspace", type=str, default="")
+    ap.add_argument("--swanlab_tags", type=str, default="DehazeBench,BiLaLoRA,MaritimeHazeV2,M6online")
+    ap.add_argument("--swanlab_description", type=str, default="")
+    ap.add_argument("--swanlab_resume_id", type=str, default="", help="Existing SwanLab run ID (auto-read from swanlab_run_id.txt on resume)")
+    ap.add_argument("--swanlab_backfill_csv", action="store_true", default=True,
+                    help="When creating a new SwanLab run while resuming Stage 1, replay prior loss/val CSV rows")
+    ap.add_argument("--no_swanlab_backfill_csv", action="store_false", dest="swanlab_backfill_csv")
     return ap.parse_args()
 
 
@@ -1556,18 +1820,17 @@ def main() -> None:
         logger.warning("Running on CPU (CUDA unavailable).")
 
     # Save exact run configuration for reproducibility
+    run_cfg_payload = {
+        "args": vars(args),
+        "synth_kwargs": DEFAULT_020A_SYNTH_KWARGS,
+        "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
+    }
     (out_dir / "run_config.json").write_text(
-        json.dumps(
-            {
-                "args": vars(args),
-                "synth_kwargs": DEFAULT_020A_SYNTH_KWARGS,
-                "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
-            },
-            indent=2,
-            ensure_ascii=False,
-        ),
+        json.dumps(run_cfg_payload, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
+
+    sw = SwanLabTracker(args, out_dir, run_cfg_payload, logger)
 
     final_weights_dir = out_dir / "final_weights"
     final_weights_dir.mkdir(parents=True, exist_ok=True)
@@ -1575,71 +1838,85 @@ def main() -> None:
 
     t_total = time.perf_counter()
     stage1_best: Optional[Path] = None
+    sw_state = "success"
+    sw_err: Optional[str] = None
 
-    if args.stage in ("all", "base"):
-        stage1_best = run_stage1_base(args, out_dir, device, logger)
+    try:
+        if args.stage in ("all", "base"):
+            stage1_best = run_stage1_base(args, out_dir, device, logger, sw=sw)
 
-    if args.stage in ("all", "reparam"):
-        if stage1_best is None:
-            cand_ema = out_dir / "stage1_base" / "weights" / "base_train_best_ema.pth"
-            cand_raw = out_dir / "stage1_base" / "weights" / "base_train_best_raw.pth"
-            stage1_best = cand_ema if cand_ema.exists() else cand_raw
-        if not stage1_best.exists():
-            raise FileNotFoundError(f"Missing Stage-1 checkpoint for reparam: {stage1_best}")
-        run_reparam(stage1_best, base_reparam_path, device, logger)
+        if args.stage in ("all", "reparam"):
+            if stage1_best is None:
+                cand_ema = out_dir / "stage1_base" / "weights" / "base_train_best_ema.pth"
+                cand_raw = out_dir / "stage1_base" / "weights" / "base_train_best_raw.pth"
+                stage1_best = cand_ema if cand_ema.exists() else cand_raw
+            if not stage1_best.exists():
+                raise FileNotFoundError(f"Missing Stage-1 checkpoint for reparam: {stage1_best}")
+            run_reparam(stage1_best, base_reparam_path, device, logger)
 
-    best_lora_path = out_dir / "stage2_lora" / "weights" / "LoRA_best.pth"
-    final_lora_path = out_dir / "stage2_lora" / "weights" / "LoRA_final.pth"
+        best_lora_path = out_dir / "stage2_lora" / "weights" / "LoRA_best.pth"
+        final_lora_path = out_dir / "stage2_lora" / "weights" / "LoRA_final.pth"
 
-    if args.stage in ("all", "lora"):
-        if not base_reparam_path.exists():
-            raise FileNotFoundError(f"Missing reparameterized Base.pth: {base_reparam_path}")
-        best_lora_path, final_lora_path = run_stage2_lora(args, base_reparam_path, out_dir, device, logger)
-        if best_lora_path.exists():
-            shutil.copy2(best_lora_path, final_weights_dir / "LoRA_best.pth")
-        if final_lora_path.exists():
-            shutil.copy2(final_lora_path, final_weights_dir / "LoRA_final.pth")
+        if args.stage in ("all", "lora"):
+            if not base_reparam_path.exists():
+                raise FileNotFoundError(f"Missing reparameterized Base.pth: {base_reparam_path}")
+            best_lora_path, final_lora_path = run_stage2_lora(args, base_reparam_path, out_dir, device, logger, sw=sw)
+            if best_lora_path.exists():
+                shutil.copy2(best_lora_path, final_weights_dir / "LoRA_best.pth")
+            if final_lora_path.exists():
+                shutil.copy2(final_lora_path, final_weights_dir / "LoRA_final.pth")
 
-    if args.stage in ("all", "eval"):
-        if not base_reparam_path.exists():
-            raise FileNotFoundError(f"Missing Base.pth for evaluation: {base_reparam_path}")
-        run_final_eval(
-            args,
-            base_reparam_path,
-            {"lora_best": best_lora_path, "lora_final": final_lora_path},
-            out_dir,
-            device,
-            logger,
+        if args.stage in ("all", "eval"):
+            if not base_reparam_path.exists():
+                raise FileNotFoundError(f"Missing Base.pth for evaluation: {base_reparam_path}")
+            run_final_eval(
+                args,
+                base_reparam_path,
+                {"lora_best": best_lora_path, "lora_final": final_lora_path},
+                out_dir,
+                device,
+                logger,
+                sw=sw,
+            )
+
+        if args.cleanup_resume_on_finish:
+            resume_dir = out_dir / "resume"
+            if resume_dir.exists():
+                shutil.rmtree(resume_dir, ignore_errors=True)
+                logger.info(f"[Cleanup] Removed intermediate resume directory: {resume_dir}")
+            # Also remove redundant multi-branch raw training ckpts once Base.pth is verified
+            if args.stage == "all" and base_reparam_path.exists():
+                s1_w = out_dir / "stage1_base" / "weights"
+                if s1_w.exists():
+                    for fn in ("base_train_best_raw.pth", "base_train_best_ema.pth", "base_train_final_ema.pth"):
+                        p = s1_w / fn
+                        if p.exists():
+                            p.unlink()
+                    logger.info(f"[Cleanup] Pruned redundant Stage-1 intermediate weights in {s1_w}")
+
+        (out_dir / "DONE.json").write_text(
+            json.dumps(
+                {
+                    "status": "completed",
+                    "stage": args.stage,
+                    "elapsed_hours": round((time.perf_counter() - t_total) / 3600.0, 3),
+                    "finished_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
         )
-
-    if args.cleanup_resume_on_finish:
-        resume_dir = out_dir / "resume"
-        if resume_dir.exists():
-            shutil.rmtree(resume_dir, ignore_errors=True)
-            logger.info(f"[Cleanup] Removed intermediate resume directory: {resume_dir}")
-        # Also remove redundant multi-branch raw training ckpts once Base.pth is verified
-        if args.stage == "all" and base_reparam_path.exists():
-            s1_w = out_dir / "stage1_base" / "weights"
-            if s1_w.exists():
-                for fn in ("base_train_best_raw.pth", "base_train_final_ema.pth"):
-                    p = s1_w / fn
-                    if p.exists():
-                        p.unlink()
-                logger.info(f"[Cleanup] Pruned redundant Stage-1 intermediate weights in {s1_w}")
-
-    (out_dir / "DONE.json").write_text(
-        json.dumps(
-            {
-                "status": "completed",
-                "stage": args.stage,
-                "elapsed_hours": round((time.perf_counter() - t_total) / 3600.0, 3),
-                "finished_at": datetime.datetime.now().isoformat(timespec="seconds"),
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    logger.info(f"ALL DONE in {(time.perf_counter() - t_total) / 3600.0:.2f} hours -> {out_dir}")
+        logger.info(f"ALL DONE in {(time.perf_counter() - t_total) / 3600.0:.2f} hours -> {out_dir}")
+    except KeyboardInterrupt:
+        sw_state = "aborted"
+        raise
+    except Exception as exc:
+        sw_state = "crashed"
+        sw_err = f"{type(exc).__name__}: {exc}"
+        logger.exception(f"[FATAL] Training failed: {sw_err}")
+        raise
+    finally:
+        sw.finish(state=sw_state, error=sw_err)
 
 
 if __name__ == "__main__":

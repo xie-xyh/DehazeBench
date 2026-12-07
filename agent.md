@@ -330,7 +330,8 @@ taskset -c 0-7,12-31 python scripts/zeroshot_eval/run_benchmark.py \
   - Stage 1：`crop_size=512`、`batch_size=16`、`stage1_iters=60000`（可设 `100000` 完全对齐 `020a`）、`Adam(lr=2e-4 -> 1e-6, warmup=500, cosine)`、`EMA=0.999`、`grad_clip=1.0`、`AMP bf16 + TF32`、全图反射填充/羽化分块验证（修复原 `TestDataset` 随机 `224` 裁切评测问题）；
   - Stage 2：`lora_epochs=30`（5 ep 双层搜索 + 25 ep Top-3 微调）、`lora_batch_size=24`、`lora_crop_size=256`、`lora_lr=2e-5 -> 5e-6`、`alpha_lr=3e-4`；
   - 权重兼容：同时写入 `lora_config` 与 `nas_lora_config` 两个键，可直接被 `BiLaLoRA_Eval.py`、`BiLaLoRA_Test.py` 与 `scripts/zeroshot_eval/infer_worker.py` 加载。
-- **中间续训产物自动清理**：训练期间滚动保存 `resume/{stage1,stage2}_resume_latest.pth` 支持断连自动续训；加 `--cleanup_resume_on_finish` 后，全流程正常结束（生成 `DONE.json`）会自动删除 `resume/` 与冗余多分支中间权重，仅保留最终 `Base.pth`、`LoRA_best.pth`、`LoRA_final.pth` 以及日志、loss CSV、验证数据、曲线与样图。
+- **中间续训产物自动清理**：训练期间滚动保存 `resume/{stage1,stage2}_resume_latest.pth` 支持断连自动续训（续训自动裁剪 CSV 中 `> start_step` 的冗余尾部行保持单调）；加 `--cleanup_resume_on_finish` 后，全流程正常结束（生成 `DONE.json`）会自动删除 `resume/` 与冗余多分支中间权重，仅保留最终 `Base.pth`、`LoRA_best.pth`、`LoRA_final.pth` 以及日志、loss CSV、验证数据、曲线与样图。
+- **SwanLab 实验追踪（可选）**：加 `--swanlab`（默认 `--swanlab_project dehaze`、`--swanlab_mode online`，与 `BasicSR` `020a` 同项目便于叠加对比；本地 protobuf 存于 `<out_dir>/swanlog/`，并记录 `swanlab_run_id.txt` 支持 `resume="must"` 续传），跨机首次接续时自动按步回填历史 `loss_stage1.csv` / `val_stage1.csv` 形成完整 `step 1 → 60k` 曲线，并同步记录 Stage 1/2 标量、验证对比样图、曲线图、LoRA 门控权重与 `final_eval` 全量指标。
 
 ### 9.3 Colab 账户 A ↔ Drive 账户 B 自动化流水线（`colab/`）
 
