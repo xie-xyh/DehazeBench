@@ -342,7 +342,15 @@ taskset -c 0-7,12-31 python scripts/zeroshot_eval/run_benchmark.py \
 - **忠实原论文损失与优化**：在 FP32 中计算 `1.0·L1 + 0.1·FFTLoss`（`torch.fft.fft2` 非归一化实虚部 L1），`AdamW(lr=1e-3 -> 1e-7, betas=(0.9,0.9), wd=1e-3, warmup=500, cosine)`，官方 `grad_clip=0.01`，`EMA=0.999`，含 NaN/Inf 跳过与连续 10 步熔断保护；默认 `crop_size=512`（严格 32 倍数）、有效 `batch_size=16`（`batch_size × grad_accum` 按 GPU 显存调优）。
 - **验证、权重与日志**：全图 `pad_mult=32` 反射填充 + 羽化分块（`max_pixels_full=2_200_000, tile=1024, overlap=64`，对齐 `zeroshot_eval/common.py`）评测 `val_fast200`（raw/ema）；权重格式 `{"params": sd, "network_g": cfg, "meta": ...}` 严格兼容官方与 `infer_worker.py`，每次刷新最优即同步写入 `final_weights/StarIR_best.pth`；完整记录 `train.log`、`run_config.json`、`train/{loss,val}.csv`（续训自动单调裁剪）、TensorBoard、`train/curves.png`、`val_samples/`、`final_eval/` 与可选 `--swanlab`（online 失败自动降级 offline 防崩溃，支持 `swanlab_run_id.txt` 续传与 CSV 回填）。
 
-### 9.4 Colab 账户 A ↔ Drive 账户 B 自动化流水线（`colab/`）
+### 9.4 `03_2026_MDST-Dehaze` 三阶段在线风格迁移训练脚本（不改动原脚本）
+
+新增脚本：`repos/03_2026_MDST-Dehaze/train_maritime_online.py`（支持 `--stage all|c2h|bank|c2c|h2c|eval`、`--haze_source c2h|m6|hybrid` 与 `--resume auto`）。
+
+- **忠实 PR 2026 原方法三阶段流程**：`Stage 1 (c2h)` 无配对傅里叶雾风格迁移 `clear (4,635) ↔ real_hazy/train (356)`（`MDSTNet + D_P + D_F`，精确复刻官方权重 `1·c + 1·s + 50·id_p + 1·id_f + 10·id_pha + 5·gan_p + 0.5·gan_f`，于 `75%–95%` 步保存 5 份课程快照）→ `Bank` 生成 `5 × bank_size` 轻量负样本库 → `Stage 2 (c2c)` 教师自编码器 `Ten + Tde`（`1·L1 + 0.1·VGG19_Percep`）→ `Stage 3 (h2c)` 冻结 `Ten/Tde` 与 `C2H`，在线执行 `C2H(clear, random real_haze)` 合成（`10·L1 + 1·SelfPercep + 1·VGG19_Percep + 0.1·CurriculumContrastLoss`）→ `Stage 4 (eval)` 全量严格 FP32 评测（`pad_mult=16`）。
+- **修复上游 5 处工程缺陷**：解除非配对 `haze_names == clear_names` 断言、修复 `train_C2C.py` 跨步保留计算图导致的显存泄漏、修复 `train_H2C.py` 验证后遗漏 `encoder.train()`、以无奇点复数归一化内积实现 `cos(Δφ)` 相位损失、共享单份冻结 `VGG19` 并跳过推理态 `c_c/s_s` 冗余分支。
+- **日志、权重与清理**：全程 `strict_fp32`（规避 `FreBlock`/`SkipConnection` `rfft2` 低精度异常），输出纯 `state_dict` 权重 `final_weights/{C2H,Ten,Tde,Sen,Sen_best_psnr,Sen_best_ssim,Sen_final}.pth`（严格兼容 `inference_H2C.py` 与 `infer_worker.py`），完整记录分阶段 CSV（续训单调裁剪）、TensorBoard、曲线图、样图与 SwanLab 在线追踪（单调递增全局 step）。
+
+### 9.5 Colab 账户 A ↔ Drive 账户 B 自动化流水线（`colab/`）
 
 - `colab/setup_env.sh`：自动检测 GPU 架构（T4/L4/A100/H100 默认 `modern_cu124` `torch==2.5.1+cu124`，通过临时 constraints 锁定 `torch`/`torchvision`/`numpy==1.26.4` 防止下游 `pyiqa==0.1.16` 重复下载覆盖；Blackwell `G4` 自动切 `cu128+`；可选 `TORCH_PROFILE=legacy_cu118` 对齐 `d533`），已补齐上游 `loralib` 隐藏依赖 `ipython` 及 `pandas`，在本地 SSD 创建 Python 3.10 `uv` 虚拟环境（~1.5 min）；
 - `colab/sync_drive_b.sh`：通过账户 B 的 `rclone.conf`（配额 100% 计入账户 B）执行：
