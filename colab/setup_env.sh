@@ -93,6 +93,8 @@ else
     "setuptools<81"
     ipython
     pandas
+    lmdb
+    natsort
     pyiqa==0.1.16
     lpips==0.1.4
     timm==1.0.30

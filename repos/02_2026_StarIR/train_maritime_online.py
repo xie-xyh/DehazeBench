@@ -47,6 +47,7 @@ import contextlib
 import copy
 import csv
 import datetime
+import importlib.util
 import json
 import logging
 import math
@@ -77,7 +78,18 @@ if str(THIS_DIR) not in sys.path:
 if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from basicsr.models.archs.StarIR_arch import StarIR
+def _load_starir_cls():
+    """Load `StarIR` directly from StarIR_arch.py without triggering unused `basicsr.utils` (lmdb) imports."""
+    arch_path = THIS_DIR / "basicsr" / "models" / "archs" / "StarIR_arch.py"
+    spec = importlib.util.spec_from_file_location("starir_arch_direct", str(arch_path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not locate {arch_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.StarIR
+
+
+StarIR = _load_starir_cls()
 from maritime_synth import (
     DEFAULT_020A_PRIORS_JSON,
     DEFAULT_020A_SYNTH_KWARGS,
