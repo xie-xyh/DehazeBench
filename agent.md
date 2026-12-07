@@ -360,9 +360,11 @@ taskset -c 0-7,12-31 python scripts/zeroshot_eval/run_benchmark.py \
   - `push-output`（结束兜底全量同步：将 `val_samples/`、`samples/` 打包为单文件 `.tar` 后推送至 `gdrive_b:DehazeBench/output/<run_name>/`）；
   - `cleanup-remote-resume`（训练正常完成生成 `DONE.json` 后自动清除 Drive 端 `resume/` 与冗余多分支中间权重）；
   - `push-code`（打包单文件 `DehazeBench_code_latest.tar.gz` + `VERSION.txt` 上传至 `gdrive_b:DehazeBench/code/`，约 5s；另保留 `push-code-loose`）；
-- `colab/colab_train_runner.py`：Colab 远端多模型总控器（`--model 01_2026_BiLaLoRA | 02_2026_StarIR`，支持 `--swanlab` 透传与 `/tmp/swanlab_netrc` 自动安装），内置后台定时 `push-output-fast` 线程；退出 `finally` 时先终止在途后台同步避免与清理竞争，再执行完整 `push-output`（含 `train/{val_samples,synth_sanity}.tar`）及 `cleanup-remote-resume`；
-- `colab/run_local_a100.sh`：Mac 端一键 CLI 启动器，支持 `COLAB_GPU=auto` 按 `COLAB_GPU_LIST`（默认 `A100 L4 T4`）自动降级分配、安全上传 `rclone.conf` 与可选 `~/.swanlab/.netrc`，并通过 `trap EXIT` 与 `runtime.unassign()` 双重保证释放 GPU；
-- `colab/BiLaLoRA_Colab_A100.ipynb` / `colab/StarIR_Colab_A100.ipynb`：Web UI 一键 Notebook（当 `google-colab-cli` 遭遇 ~30.5s `POST /tun/m/assign` HTTP 503 网关超时时，可直接在浏览器 Colab 打开运行，含 `AUTO_STOP_RUNTIME=True` 结束后自动 `runtime.unassign()` 停机）。
+- `scripts/train_common.py`：全仓库共享训练基建（`SwanLabTracker`、CSV 单调裁剪、`run_online_synth_sanity`、`forward_padded_or_tiled`、GPU RGB PSNR/SSIM、`evaluate_paired_generic`、`atomic_torch_save`、`write_done_json`），后续 `03`–`10` 接入只需写 ~150 行模型/损失逻辑；
+- `colab/colab_train_runner.py`：Colab 远端通用总控器（支持任意 `repos/<model>/train_maritime_online.py` + 未知参数透传、`--auto-vram-batch` 自动显存分批、启动 60s 首次同步 + 定时 `push-output-fast`、`--swanlab` 透传与 `/tmp/swanlab_netrc` 自动安装）；退出 `finally` 时先终止在途后台同步避免竞争，再执行完整 `push-output`（含 `train/{val_samples,synth_sanity}.tar`）及 `cleanup-remote-resume`；
+- `colab/dcolab` + `colab/a100_daemon.py`：纯本地 Mac 单入口 CLI 与零 token `launchd` 10 分钟守护进程（零依赖 `d533`/`hust`；支持 `sync`/`smoke`/`enqueue`/`queue`/`status`/`watch start|stop|dry-run|logs`/`pause`/`resume`/`stop`/`secrets`，含 `flock` 防并发重开、先回收 `IDLE`/`DONE.json` 会话、合盖安全同步 `BUSY` 内核执行、基于 `DONE.json` 的 12–24h 自动续跑与 3 次快崩自动暂停熔断；详见 `colab/README.md`）；
+- `colab/DehazeBench_Universal_Colab.ipynb`（以及 `BiLaLoRA_Colab_A100.ipynb` / `StarIR_Colab_A100.ipynb`）：Web UI 通用一键 Notebook，支持 **Colab Secrets**（`RCLONE_CONF_B64`、`SWANLAB_API_KEY`）、`REQUIRE_MIN_GPU="A100"` 防静默降级、后台执行与 `AUTO_STOP_RUNTIME=True` 自动 `runtime.unassign()`；
+- `colab/run_local_a100.sh`：Mac 端轻量单次 CLI 启动器（保留兼容）。
 
 - **端到端验证记录（2026-12-07）**：已在 Colab `Tesla T4`（`torch=2.5.1+cu124, numpy=1.26.4, cv2=4.11.0`）完整跑通 4 阶段冒烟测试（`exit 0`）：`push-code`（5s）、`pull-dataset` SHA256 全部 `OK`（24,852 文件 / 0 断链）、Stage 1 在线合雾训练（`l1: 0.558→0.411`）、Reparam 数值等价（**`max_abs_diff=2.086e-06`**）、Stage 2 双层 LoRA 搜索 + Top-3 微调（`LoRA_{best,final}.pth` 双键 `nas_lora_config==lora_config`）、3 组权重 `final_eval`、Drive B 同步与远端 `resume/` 自动清理以及 `colab stop` 自动释放（累计仅消耗 `0.95 CU`）。
 

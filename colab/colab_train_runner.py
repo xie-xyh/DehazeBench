@@ -1,24 +1,30 @@
 #!/usr/bin/env python3
-"""Colab remote training orchestrator for DehazeBench -> Account B Google Drive (`output/`).
+"""Colab remote training orchestrator for DehazeBench (`01`–`10`) -> Account B Google Drive.
 
-Designed to run inside a Colab GPU session (Account A, e.g. A100 / L4 / T4) where
-`/tmp/rclone_b.conf` contains Account B's rclone OAuth config. Supports both
-`01_2026_BiLaLoRA` (default, backwards compatible) and `02_2026_StarIR`.
+Runs synchronously inside a Colab GPU Jupyter kernel (Account A) so Colab's activity-based
+liveness keeps the session alive even when the local Mac lid is closed. Expects Account B's
+rclone config at `/tmp/rclone_b.conf` (and optional SwanLab `.netrc` at `/tmp/swanlab_netrc`).
+
+Supports:
+  - `01_2026_BiLaLoRA` (default, 100% backwards-compatible)
+  - `02_2026_StarIR` (TPAMI 2026, with optional `--auto-vram-batch`)
+  - Any future `repos/<model>/train_maritime_online.py` following the standard CLI contract
+    (extra unrecognized flags are forwarded directly to the trainer script).
 
 Lifecycle:
-  1. Clone / update `DehazeBench` from GitHub to `/content/DehazeBench`.
-  2. Install optional SwanLab `.netrc` (from `/tmp/swanlab_netrc`, chmod 600, never logged).
+  1. Clone / fast-forward pull `DehazeBench` from GitHub to `/content/DehazeBench`.
+  2. Install optional SwanLab `.netrc` (`/tmp/swanlab_netrc` -> `~/.swanlab/.netrc`, mode 600).
   3. Run `colab/setup_env.sh` to create Python 3.10 uv venv on local SSD.
   4. Mirror clean code snapshot to `gdrive_b:DehazeBench/code` (optional).
   5. Pull `MaritimeHazeV2_*.tar` from `gdrive_b:DehazeBench/datasets_pack`, verify SHA256,
      extract into `/content/DehazeBench/datasets/MaritimeHazeV2`, verify 0 broken symlinks.
-  6. Restore prior `gdrive_b:DehazeBench/output/<run_name>` if resuming.
-  7. Run `repos/<model>/train_maritime_online.py` while a daemon thread syncs logs, loss CSVs,
-     validation metrics, TensorBoard, and rolling resume checkpoints to
-     `gdrive_b:DehazeBench/output/<run_name>` every `--sync-interval` seconds.
-  8. In `finally`: terminate any in-flight periodic sync, run a final `push-output` (packing
-     sample PNG directories into `.tar`), and if `DONE.json` exists with `--cleanup-resume`,
-     prune remote `resume/` and redundant intermediate checkpoints.
+  6. Restore prior `gdrive_b:DehazeBench/output/<run_name>` if resuming (`--resume auto`).
+  7. Run `repos/<model>/train_maritime_online.py` while a daemon thread executes an initial
+     fast sync after 60s (so `run_config.json` & `swanlab_run_id.txt` land in Drive promptly)
+     and periodic `push-output-fast` every `--sync-interval` seconds.
+  8. In `finally`: stop any in-flight periodic sync, run full `push-output` (packing sample
+     PNG directories into `.tar`), and if `DONE.json` exists with `--cleanup-resume`, prune
+     remote `resume/` and redundant intermediate weights on Drive B.
 """
 
 from __future__ import annotations
@@ -50,19 +56,54 @@ def run_stream(cmd: list[str] | str, cwd: str | None = None, env: dict | None = 
     return p.wait()
 
 
-def detect_gpu_tag() -> str:
+def detect_gpu_info() -> tuple[str, int]:
+    """Return (short_tag, vram_mib)."""
+    tag = "colab-cpu"
+    vram_mib = 0
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
             stderr=subprocess.DEVNULL,
             text=True,
-        ).strip().splitlines()[0].lower()
+        ).strip().splitlines()[0]
+        parts = [x.strip() for x in out.split(",")]
+        name_l = parts[0].lower()
+        tag = "colab-gpu"
         for key in ("h100", "a100", "l4", "t4", "g4", "v100", "4090", "3090"):
-            if key in out:
-                return f"colab-{key}"
-        return "colab-gpu"
+            if key in name_l:
+                tag = f"colab-{key}"
+                break
+        if len(parts) > 1:
+            vram_mib = int(float(parts[1]))
     except Exception:
-        return "colab-cpu"
+        pass
+    return tag, vram_mib
+
+
+def resolve_auto_vram_batch(model: str, vram_mib: int) -> tuple[int, int, bool]:
+    """Return (batch_size, grad_accum, grad_checkpoint) targeting effective_bs=16 @ crop=512."""
+    if model == "01_2026_BiLaLoRA":
+        if vram_mib >= 35000:
+            return 16, 1, False
+        if vram_mib >= 20000:
+            return 8, 2, False
+        return 4, 4, False
+    if model == "02_2026_StarIR":
+        if vram_mib >= 70000:
+            return 8, 2, False
+        if vram_mib >= 35000:
+            return 4, 4, False
+        if vram_mib >= 20000:
+            return 2, 8, True
+        return 1, 16, False
+    # Sensible default for generic 03-10 models
+    if vram_mib >= 70000:
+        return 16, 1, False
+    if vram_mib >= 35000:
+        return 8, 2, False
+    if vram_mib >= 20000:
+        return 4, 4, False
+    return 2, 8, False
 
 
 def install_swanlab_netrc(src_path: str) -> bool:
@@ -81,34 +122,39 @@ def install_swanlab_netrc(src_path: str) -> bool:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Orchestrate DehazeBench training on Colab -> Drive B")
-    ap.add_argument("--model", default="01_2026_BiLaLoRA", choices=["01_2026_BiLaLoRA", "02_2026_StarIR"])
+    ap.add_argument("--model", default="01_2026_BiLaLoRA", help="Directory under repos/ containing train_maritime_online.py")
+    ap.add_argument("--train-script", default="train_maritime_online.py", help="Trainer script filename inside repos/<model>/")
     ap.add_argument("--run-name", default="")
     ap.add_argument("--repo-url", default="https://github.com/xie-xyh/DehazeBench.git")
     ap.add_argument("--local-repo", default="/content/DehazeBench")
     ap.add_argument("--rclone-conf", default="/tmp/rclone_b.conf")
     ap.add_argument("--rclone-remote", default="gdrive_b:DehazeBench")
     ap.add_argument("--torch-profile", default="auto")
+    ap.add_argument("--install-extras", default="", help="Override setup_env.sh INSTALL_EXTRAS (bilalora|starir|full)")
     ap.add_argument("--sync-interval", type=int, default=300, help="Background Drive sync period in seconds")
+    ap.add_argument("--initial-sync-delay", type=int, default=60, help="Seconds before first fast Drive sync")
     ap.add_argument("--push-code", action="store_true", default=True)
     ap.add_argument("--no-push-code", action="store_false", dest="push_code")
     ap.add_argument("--cleanup-resume", action="store_true", default=True)
     ap.add_argument("--no-cleanup-resume", action="store_false", dest="cleanup_resume")
     ap.add_argument("--skip-setup", action="store_true", default=False)
     ap.add_argument("--skip-dataset", action="store_true", default=False)
+    ap.add_argument("--auto-vram-batch", action="store_true", default=False,
+                    help="Auto-select (batch_size, grad_accum) from live VRAM when --batch-size is 0")
 
     # Shared training flags
-    ap.add_argument("--stage", default="all", choices=["all", "base", "reparam", "lora", "train", "eval"])
+    ap.add_argument("--stage", default="all")
     ap.add_argument("--stage1-iters", type=int, default=60000)
-    ap.add_argument("--total-iters", type=int, default=0, help="StarIR total iters (0 -> reuse --stage1-iters)")
-    ap.add_argument("--batch-size", type=int, default=0, help="0 = model default (16 for 01, 4 for 02)")
-    ap.add_argument("--grad-accum", type=int, default=0, help="0 = model default (1 for 01, 4 for 02)")
+    ap.add_argument("--total-iters", type=int, default=0, help="Total iters (0 -> reuse --stage1-iters)")
+    ap.add_argument("--batch-size", type=int, default=0, help="0 = auto/model default")
+    ap.add_argument("--grad-accum", type=int, default=0, help="0 = auto/model default")
     ap.add_argument("--crop-size", type=int, default=512)
     ap.add_argument("--warmup-iters", type=int, default=500)
     ap.add_argument("--val-freq", type=int, default=2500)
     ap.add_argument("--save-freq", type=int, default=1000)
     ap.add_argument("--log-freq", type=int, default=100)
     ap.add_argument("--amp-dtype", default="bf16", choices=["bf16", "fp16", "fp32"])
-    ap.add_argument("--num-workers", type=int, default=0, help="0 = auto (min(10, cpu_count-2))")
+    ap.add_argument("--num-workers", type=int, default=0, help="0 = auto (min(10, max(2, cpu_count-2)))")
     ap.add_argument("--val-max-samples", type=int, default=0, help="0 = full meta_info_val_fast200")
     ap.add_argument("--eval-max-samples", type=int, default=0, help="0 = full val (584) & test (583)")
     ap.add_argument("--no-eval-pyiqa", action="store_true", default=False)
@@ -137,7 +183,7 @@ def main() -> None:
     ap.add_argument("--skip-synth-sanity", action="store_true", default=False)
     ap.add_argument("--benchmark-steps", type=int, default=0)
 
-    # Optional SwanLab tracking flags (shared across models)
+    # Optional SwanLab tracking flags (shared across all models)
     ap.add_argument("--swanlab", action="store_true", default=False)
     ap.add_argument("--no-swanlab", action="store_false", dest="swanlab")
     ap.add_argument("--swanlab-project", default="dehaze")
@@ -147,14 +193,13 @@ def main() -> None:
     ap.add_argument("--swanlab-description", default="")
     ap.add_argument("--swanlab-resume-id", default="")
     ap.add_argument("--swanlab-netrc", default="/tmp/swanlab_netrc")
-    args = ap.parse_args()
+
+    args, passthrough_args = ap.parse_known_args()
+    if passthrough_args and passthrough_args[0] == "--":
+        passthrough_args = passthrough_args[1:]
 
     if not args.run_name:
-        args.run_name = (
-            "02_2026_StarIR_MHv2_M6online"
-            if args.model == "02_2026_StarIR"
-            else "01_2026_BiLaLoRA_MHv2_M6online_A100"
-        )
+        args.run_name = f"{args.model}_MHv2_M6online"
 
     if not os.path.isfile(args.rclone_conf):
         print(f"ERROR: Missing Account B rclone config at {args.rclone_conf}", file=sys.stderr, flush=True)
@@ -170,8 +215,16 @@ def main() -> None:
     env["TORCH_PROFILE"] = args.torch_profile
     env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
-    if "INSTALL_EXTRAS" not in env:
-        env["INSTALL_EXTRAS"] = "starir" if args.model == "02_2026_StarIR" else "bilalora"
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    if args.install_extras:
+        env["INSTALL_EXTRAS"] = args.install_extras
+    elif "INSTALL_EXTRAS" not in env:
+        if args.model == "01_2026_BiLaLoRA":
+            env["INSTALL_EXTRAS"] = "bilalora"
+        elif args.model == "02_2026_StarIR":
+            env["INSTALL_EXTRAS"] = "starir"
+        else:
+            env["INSTALL_EXTRAS"] = "full"
 
     local_repo = Path(args.local_repo)
     if not (local_repo / ".git").is_dir():
@@ -180,6 +233,12 @@ def main() -> None:
             sys.exit(rc)
     else:
         run_stream(["git", "-C", str(local_repo), "pull", "--ff-only"], env=env)
+
+    train_cwd_path = local_repo / "repos" / args.model
+    train_script_path = train_cwd_path / args.train_script
+    if not train_script_path.is_file():
+        print(f"ERROR: Missing trainer script: {train_script_path}", file=sys.stderr, flush=True)
+        sys.exit(2)
 
     sync_sh = str(local_repo / "colab" / "sync_drive_b.sh")
     setup_sh = str(local_repo / "colab" / "setup_env.sh")
@@ -200,30 +259,34 @@ def main() -> None:
         if rc != 0:
             sys.exit(rc)
 
-    # 4. Pull any existing resume state from Account B Drive
+    # 4. Restore any existing resume state from Account B Drive
     out_dir = local_repo / "outputs" / args.run_name
     out_dir.mkdir(parents=True, exist_ok=True)
     if args.resume != "none" and args.benchmark_steps <= 0:
         run_stream(["bash", sync_sh, "pull-resume", args.run_name, str(out_dir)], env=env)
 
-    # 5. Build model-specific training command
-    cpus = os.cpu_count() or 4
-    num_workers = args.num_workers if args.num_workers > 0 else max(2, min(10, cpus - 2))
+    # 5. Build model-specific or generic training command
+    cpus = os.cpu_count() or 2
+    num_workers = args.num_workers if args.num_workers > 0 else (2 if cpus <= 2 else max(2, min(10, cpus - 2)))
     py = "/content/.venv_dehaze/bin/python"
-    gpu_tag = detect_gpu_tag()
+    gpu_tag, vram_mib = detect_gpu_info()
+    auto_bs, auto_ga, auto_ckpt = resolve_auto_vram_batch(args.model, vram_mib)
+    print(f"[runner] Detected hardware: tag={gpu_tag} vram={vram_mib}MiB cpus={cpus} num_workers={num_workers}", flush=True)
+
+    total_iters = args.total_iters if args.total_iters > 0 else args.stage1_iters
+    train_script = str(train_script_path)
+    train_cwd = str(train_cwd_path)
 
     if args.model == "01_2026_BiLaLoRA":
-        bs = args.batch_size if args.batch_size > 0 else 16
-        ga = args.grad_accum if args.grad_accum > 0 else 1
-        train_script = str(local_repo / "repos" / "01_2026_BiLaLoRA" / "train_maritime_online.py")
-        train_cwd = str(local_repo / "repos" / "01_2026_BiLaLoRA")
+        bs = args.batch_size if args.batch_size > 0 else (auto_bs if args.auto_vram_batch else 16)
+        ga = args.grad_accum if args.grad_accum > 0 else (auto_ga if args.auto_vram_batch else 1)
         t_cmd = [
             py, "-u", train_script,
             "--stage", args.stage,
             "--data_root", str(local_repo / "datasets" / "MaritimeHazeV2"),
             "--out_dir", str(out_dir),
             "--seed", str(args.seed),
-            "--stage1_iters", str(args.stage1_iters),
+            "--stage1_iters", str(total_iters),
             "--batch_size", str(bs),
             "--grad_accum", str(ga),
             "--crop_size", str(args.crop_size),
@@ -242,13 +305,11 @@ def main() -> None:
             "--resume", args.resume,
         ]
         default_tags = f"DehazeBench,BiLaLoRA,MaritimeHazeV2,M6online,{gpu_tag}"
-    else:
-        bs = args.batch_size if args.batch_size > 0 else 4
-        ga = args.grad_accum if args.grad_accum > 0 else 4
-        total_iters = args.total_iters if args.total_iters > 0 else args.stage1_iters
+    elif args.model == "02_2026_StarIR":
+        bs = args.batch_size if args.batch_size > 0 else (auto_bs if args.auto_vram_batch else 4)
+        ga = args.grad_accum if args.grad_accum > 0 else (auto_ga if args.auto_vram_batch else 4)
+        use_ckpt = args.grad_checkpoint or (args.auto_vram_batch and args.batch_size == 0 and auto_ckpt)
         stage_arg = "train" if args.stage == "base" else args.stage
-        train_script = str(local_repo / "repos" / "02_2026_StarIR" / "train_maritime_online.py")
-        train_cwd = str(local_repo / "repos" / "02_2026_StarIR")
         t_cmd = [
             py, "-u", train_script,
             "--stage", stage_arg,
@@ -275,7 +336,7 @@ def main() -> None:
             "--num_workers", str(num_workers),
             "--resume", args.resume,
         ]
-        if args.grad_checkpoint:
+        if use_ckpt:
             t_cmd.append("--grad_checkpoint")
         if args.init_ckpt:
             t_cmd.extend(["--init_ckpt", args.init_ckpt])
@@ -284,6 +345,31 @@ def main() -> None:
         if args.benchmark_steps > 0:
             t_cmd.extend(["--benchmark_steps", str(args.benchmark_steps)])
         default_tags = f"DehazeBench,StarIR,MaritimeHazeV2,M6online,{args.arch_preset},{gpu_tag}"
+    else:
+        # Generic contract for 03..10 `repos/<model>/train_maritime_online.py`
+        bs = args.batch_size if args.batch_size > 0 else auto_bs
+        ga = args.grad_accum if args.grad_accum > 0 else auto_ga
+        short_model = args.model.split("_", 2)[-1]
+        t_cmd = [
+            py, "-u", train_script,
+            "--stage", args.stage,
+            "--data_root", str(local_repo / "datasets" / "MaritimeHazeV2"),
+            "--out_dir", str(out_dir),
+            "--seed", str(args.seed),
+            "--total_iters", str(total_iters),
+            "--batch_size", str(bs),
+            "--grad_accum", str(ga),
+            "--crop_size", str(args.crop_size),
+            "--val_freq", str(args.val_freq),
+            "--save_freq", str(args.save_freq),
+            "--log_freq", str(args.log_freq),
+            "--amp_dtype", args.amp_dtype,
+            "--num_workers", str(num_workers),
+            "--resume", args.resume,
+        ]
+        if args.init_ckpt:
+            t_cmd.extend(["--init_ckpt", args.init_ckpt])
+        default_tags = f"DehazeBench,{short_model},MaritimeHazeV2,M6online,{gpu_tag}"
 
     if args.val_max_samples > 0:
         t_cmd.extend(["--val_max_samples", str(args.val_max_samples)])
@@ -308,6 +394,9 @@ def main() -> None:
         if args.swanlab_resume_id:
             t_cmd.extend(["--swanlab_resume_id", args.swanlab_resume_id])
 
+    if passthrough_args:
+        t_cmd.extend(passthrough_args)
+
     if args.benchmark_steps > 0:
         rc = run_stream(t_cmd, cwd=train_cwd, env=env)
         sys.exit(rc)
@@ -316,20 +405,26 @@ def main() -> None:
     sync_lock = threading.Lock()
     active_bg_proc: dict[str, subprocess.Popen | None] = {"p": None}
 
+    def _run_fast_sync(label: str) -> None:
+        if sync_lock.acquire(blocking=False):
+            try:
+                print(f"\n[runner] {label} -> {args.rclone_remote}/output/{args.run_name} ...", flush=True)
+                p = subprocess.Popen(
+                    ["bash", sync_sh, "push-output-fast", args.run_name, str(out_dir)],
+                    env=env,
+                )
+                active_bg_proc["p"] = p
+                p.wait()
+            finally:
+                active_bg_proc["p"] = None
+                sync_lock.release()
+
     def _bg_sync() -> None:
+        first_wait = max(15, min(args.initial_sync_delay, max(30, args.sync_interval)))
+        if not stop_evt.wait(first_wait):
+            _run_fast_sync("Initial sync")
         while not stop_evt.wait(max(30, args.sync_interval)):
-            if sync_lock.acquire(blocking=False):
-                try:
-                    print(f"\n[runner] Periodic sync -> {args.rclone_remote}/output/{args.run_name} ...", flush=True)
-                    p = subprocess.Popen(
-                        ["bash", sync_sh, "push-output-fast", args.run_name, str(out_dir)],
-                        env=env,
-                    )
-                    active_bg_proc["p"] = p
-                    p.wait()
-                finally:
-                    active_bg_proc["p"] = None
-                    sync_lock.release()
+            _run_fast_sync("Periodic sync")
 
     th = threading.Thread(target=_bg_sync, daemon=True)
     th.start()

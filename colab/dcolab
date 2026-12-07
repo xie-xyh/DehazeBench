@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+# Single-entry local Mac CLI for DehazeBench Colab A-to-B training (zero dependency on d533/hust).
+#
+# Fixed workflow:
+#   1. Adapt model -> repos/<model>/train_maritime_online.py (reuse scripts/train_common.py)
+#   2. ./colab/dcolab sync
+#   3. ./colab/dcolab smoke <model>
+#   4. ./colab/dcolab enqueue <model> <run_name> [--gpus A100,H100] [-- <extra flags>]
+#   5. ./colab/dcolab watch start     # zero-token macOS launchd 10-min A100->H100 watcher + reaper
+#      ./colab/dcolab status          # live CU balance, sessions, queue, Drive B latest step
+#      ./colab/dcolab pause | resume | stop
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+DAEMON="${SCRIPT_DIR}/a100_daemon.py"
+COLAB_BIN="${COLAB_BIN:-${HOME}/.local/bin/colab}"
+RCLONE_LOCAL_CONF="${RCLONE_LOCAL_CONF:-${HOME}/.config/rclone/rclone.conf}"
+
+usage() {
+  cat << 'USAGE'
+Usage: ./colab/dcolab <command> [args...]
+
+Commands:
+  sync                                  Compile-check Python/bash scripts & `git push origin main`
+  smoke <model> [--gpu T4] [--iters 12] [--crop 512] [-- <extra>]
+                                        End-to-end GPU smoke test on ephemeral VM (auto `colab stop`)
+  enqueue <model> <run_name> [opts]     Add/update a production job in ~/.config/dehaze-colab/queue.json
+  queue                                 Print current job queue JSON
+  status [--fast]                       Show daemon, CU balance, live sessions, & Drive B progress
+  watch install|start|stop|once|dry-run|logs [--interval 600]
+                                        Control zero-token macOS launchd 10-min A100+ watcher
+  pause [reason]                        Pause GPU probing (idle-session reaping stays active!)
+  resume                                Resume GPU probing & clear crash-loop counters
+  stop [session] [--no-pause]           Stop Colab GPU session(s) immediately (+ auto-pause queue)
+  secrets                               Copy base64 rclone.conf to macOS clipboard (for Colab Secrets)
+USAGE
+}
+
+CMD="${1:-help}"
+shift || true
+
+case "${CMD}" in
+  sync)
+    echo "[dcolab] Running syntax checks..."
+    python3 -m py_compile "${SCRIPT_DIR}/colab_train_runner.py" "${SCRIPT_DIR}/a100_daemon.py" "${REPO_ROOT}/scripts/train_common.py"
+    for f in "${REPO_ROOT}"/repos/*/train_maritime_online.py; do
+      [[ -f "${f}" ]] && python3 -m py_compile "${f}"
+    done
+    bash -n "${SCRIPT_DIR}/setup_env.sh" "${SCRIPT_DIR}/sync_drive_b.sh" "${SCRIPT_DIR}/run_local_a100.sh" "${SCRIPT_DIR}/dcolab"
+    echo "[dcolab] Git status:"
+    git -C "${REPO_ROOT}" status -s
+    echo "[dcolab] Pushing origin main..."
+    git -C "${REPO_ROOT}" push origin main
+    echo "[dcolab] Synced HEAD=$(git -C "${REPO_ROOT}" rev-parse --short HEAD)."
+    ;;
+
+  smoke)
+    MODEL="${1:?Usage: $0 smoke <model> [--gpu T4] [--iters 12] [--crop 512] [-- <extra>]}"
+    shift
+    GPU="T4"
+    ITERS="12"
+    CROP="512"
+    EXTRA=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --gpu) GPU="$2"; shift 2 ;;
+        --iters) ITERS="$2"; shift 2 ;;
+        --crop) CROP="$2"; shift 2 ;;
+        --) shift; EXTRA+=("$@"); break ;;
+        *) EXTRA+=("$1"); shift ;;
+      esac
+    done
+    if [[ ! -f "${RCLONE_LOCAL_CONF}" ]]; then
+      echo "[dcolab] ERROR: Missing ${RCLONE_LOCAL_CONF}" >&2
+      exit 1
+    fi
+    SHORT="$(echo "${MODEL}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g' | cut -c1-12)"
+    SESSION="smoke-${SHORT}"
+    RUN_NAME="_smoke_${MODEL}_$(date +%Y%m%d_%H%M%S)"
+    CREATED=0
+    _smoke_cleanup() {
+      local rc=$?
+      echo ""
+      if [[ "${CREATED}" == "1" ]]; then
+        echo "[dcolab] Releasing smoke session '${SESSION}' (rc=${rc})..."
+        "${COLAB_BIN}" stop -s "${SESSION}" || true
+        "${COLAB_BIN}" sessions || true
+      fi
+      exit "${rc}"
+    }
+    trap _smoke_cleanup EXIT
+
+    echo "[dcolab] Provisioning ephemeral ${GPU} session '${SESSION}' for ${MODEL} smoke test..."
+    "${COLAB_BIN}" new -s "${SESSION}" --gpu "${GPU}"
+    CREATED=1
+    "${COLAB_BIN}" upload -s "${SESSION}" "${RCLONE_LOCAL_CONF}" /tmp/rclone_b.conf
+    "${COLAB_BIN}" upload -s "${SESSION}" "${SCRIPT_DIR}/colab_train_runner.py" /content/colab_train_runner.py
+
+    EXTRA_JSON="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${EXTRA[@]+"${EXTRA[@]}"}")"
+    "${COLAB_BIN}" exec -s "${SESSION}" --timeout 0 \
+      --env "MODEL=${MODEL}" \
+      --env "RUN_NAME=${RUN_NAME}" \
+      --env "ITERS=${ITERS}" \
+      --env "CROP=${CROP}" \
+      --env "EXTRA_JSON=${EXTRA_JSON}" << 'PYEOF'
+import json, os, subprocess, sys
+from pathlib import Path
+os.chmod("/tmp/rclone_b.conf", 0o600)
+model = os.environ["MODEL"]
+run_name = os.environ["RUN_NAME"]
+iters = os.environ["ITERS"]
+crop = os.environ["CROP"]
+extra = json.loads(os.environ.get("EXTRA_JSON", "[]"))
+
+cmd = [
+    sys.executable, "-u", "/content/colab_train_runner.py",
+    "--model", model,
+    "--run-name", run_name,
+    "--stage", "all",
+    "--total-iters", iters,
+    "--stage1-iters", iters,
+    "--crop-size", crop,
+    "--auto-vram-batch",
+    "--amp-dtype", "fp16",
+    "--warmup-iters", str(max(1, min(10, int(iters) // 2))),
+    "--log-freq", str(max(1, int(iters) // 3)),
+    "--val-freq", iters,
+    "--save-freq", str(max(1, int(iters) // 2)),
+    "--val-max-samples", "2",
+    "--eval-max-samples", "2",
+    "--no-eval-pyiqa",
+    "--lora-epochs", "2",
+    "--lora-search-epochs", "1",
+    "--lora-batch-size", "8",
+    "--resume", "none",
+    "--no-push-code",
+    "--cleanup-resume",
+    "--sync-interval", "3600",
+] + extra
+
+p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+assert p.stdout is not None
+for line in p.stdout:
+    print(line, end="", flush=True)
+rc = p.wait()
+summary = Path("/content/DehazeBench/outputs") / run_name / "final_eval" / "final_summary.json"
+if summary.is_file():
+    print("\n=== SMOKE final_summary.json ===")
+    print(summary.read_text(encoding="utf-8"))
+Path("/tmp/rclone_b.conf").unlink(missing_ok=True)
+sys.exit(rc)
+PYEOF
+    ;;
+
+  watch)
+    SUB="${1:-status}"
+    shift || true
+    case "${SUB}" in
+      once) python3 -u "${DAEMON}" tick "$@" ;;
+      dry-run) python3 -u "${DAEMON}" tick --dry-run "$@" ;;
+      install|start|stop|logs) python3 -u "${DAEMON}" watch "${SUB}" "$@" ;;
+      status) python3 -u "${DAEMON}" status "$@" ;;
+      *) echo "Unknown watch subcommand: ${SUB}" >&2; usage; exit 2 ;;
+    esac
+    ;;
+
+  enqueue|queue|status|pause|resume|stop)
+    python3 -u "${DAEMON}" "${CMD}" "$@"
+    ;;
+
+  secrets)
+    if [[ ! -f "${RCLONE_LOCAL_CONF}" ]]; then
+      echo "[dcolab] ERROR: Missing ${RCLONE_LOCAL_CONF}" >&2
+      exit 1
+    fi
+    base64 < "${RCLONE_LOCAL_CONF}" | tr -d '\n' | pbcopy
+    echo "[dcolab] Copied base64-encoded rclone.conf directly to macOS clipboard (not echoed)."
+    echo "         In Colab Web UI -> left sidebar key icon (Secrets) -> add secret:"
+    echo "           Name : RCLONE_CONF_B64"
+    echo "           Value: Cmd+V (and toggle Notebook access ON)"
+    echo "         Also add your SwanLab key as secret: SWANLAB_API_KEY"
+    ;;
+
+  help|-h|--help)
+    usage
+    ;;
+
+  *)
+    echo "Unknown command: ${CMD}" >&2
+    usage
+    exit 2
+    ;;
+esac

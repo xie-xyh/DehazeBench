@@ -1,0 +1,955 @@
+#!/usr/bin/env python3
+"""Zero-token local Mac Colab GPU watcher, job queue, and idle-session reaper for DehazeBench.
+
+Designed to run standalone on macOS (invoked manually or via launchd every 10 minutes),
+with ZERO dependency on `d533`, `hust`, or LLM API tokens.
+
+Safety guarantees:
+  1. Single-instance `fcntl.flock` lock prevents concurrent double-allocation.
+  2. Idle / completed session reaping runs FIRST on every tick — even while paused.
+  3. Only probes GPUs explicitly listed in each job's `gpu_priority` (default: A100 -> H100).
+     Never allocates T4, L4, or CPU during production watching.
+  4. Never opens a duplicate GPU session when a managed or target-tier GPU is already BUSY.
+  5. Lid-close-safe launch: runs `colab_train_runner.py` synchronously inside Colab's IPython
+     kernel so Colab's activity-based liveness keeps training alive if Mac closes its lid.
+     Local detached wrapper ONLY stops the VM if `rc == 0` or the remote kernel is `IDLE`
+     (never kills live training on transient Wi-Fi/sleep websocket drops).
+  6. Crash-loop circuit breaker: if a job exits as IDLE within `short_run_sec` (default 300s)
+     3 times in a row without `DONE.json`, auto-creates `PAUSE` and alerts via macOS banner.
+  7. Never prints or writes secret contents (`rclone.conf`, `~/.swanlab/.netrc`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+STATE_DIR = Path(os.environ.get("DEHAZE_COLAB_HOME", str(Path.home() / ".config" / "dehaze-colab")))
+QUEUE_FILE = STATE_DIR / "queue.json"
+STATE_FILE = STATE_DIR / "state.json"
+PAUSE_FILE = STATE_DIR / "PAUSE"
+LOCK_FILE = STATE_DIR / "watcher.lock"
+LOG_DIR = STATE_DIR / "logs"
+PLIST_LABEL = "com.dehazebench.colab.watcher"
+PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / f"{PLIST_LABEL}.plist"
+
+RCLONE_CONF = Path(os.environ.get("RCLONE_LOCAL_CONF", str(Path.home() / ".config" / "rclone" / "rclone.conf")))
+SWANLAB_NETRC = Path(os.environ.get("SWANLAB_NETRC_LOCAL", str(Path.home() / ".swanlab" / ".netrc")))
+RCLONE_REMOTE = os.environ.get("RCLONE_REMOTE", "gdrive_b:DehazeBench")
+
+REAP_GRACE_SEC = 180        # Ignore IDLE within first 3 min right after launch
+SHORT_RUN_FAIL_SEC = 300    # Sessions dying <5 min count toward crash-loop breaker
+MAX_CONSEC_SHORT_FAILS = 3
+
+
+def now_iso() -> str:
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def now_ts() -> float:
+    return time.time()
+
+
+def find_bin(name: str, candidates: List[str]) -> Optional[str]:
+    for c in candidates:
+        p = Path(c).expanduser()
+        if p.is_file() and os.access(str(p), os.X_OK):
+            return str(p)
+    return shutil.which(name)
+
+
+def get_colab_bin() -> str:
+    b = find_bin("colab", [os.environ.get("COLAB_BIN", ""), "~/.local/bin/colab", "/opt/homebrew/bin/colab", "/usr/local/bin/colab"])
+    if not b:
+        raise RuntimeError("Could not find `colab` CLI. Install via `uv tool install google-colab-cli`.")
+    return b
+
+
+def get_rclone_bin() -> Optional[str]:
+    return find_bin("rclone", [os.environ.get("RCLONE_BIN", ""), "/opt/homebrew/bin/rclone", "/usr/local/bin/rclone", "~/.local/bin/rclone"])
+
+
+def notify_macos(title: str, message: str) -> None:
+    osa = find_bin("osascript", ["/usr/bin/osascript"])
+    if not osa:
+        return
+    safe_t = title.replace("\\", "\\\\").replace('"', '\\"')
+    safe_m = message.replace("\\", "\\\\").replace('"', '\\"')
+    try:
+        subprocess.run(
+            [osa, "-e", f'display notification "{safe_m}" with title "{safe_t}"'],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def log_line(msg: str) -> None:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    line = f"[{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
+    print(line, flush=True)
+    try:
+        with open(LOG_DIR / "daemon.log", "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
+def atomic_write_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_json(path: Path, default: Any) -> Any:
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def default_queue() -> Dict[str, Any]:
+    return {
+        "version": 1,
+        "repo_dir": str(REPO_ROOT),
+        "rclone_remote": RCLONE_REMOTE,
+        "jobs": [
+            {
+                "id": "02_2026_StarIR_MHv2_M6online",
+                "model": "02_2026_StarIR",
+                "run_name": "02_2026_StarIR_MHv2_M6online",
+                "session_name": "dehaze-starir",
+                "gpu_priority": ["A100", "H100"],
+                "high_mem": False,
+                "enabled": True,
+                "auto_resume": True,
+                "status": "pending",
+                "extra_args": [
+                    "--arch-preset", "small",
+                    "--stage", "all",
+                    "--total-iters", "60000",
+                    "--crop-size", "512",
+                    "--auto-vram-batch",
+                    "--lr", "1e-3",
+                    "--end-lr", "1e-7",
+                    "--warmup-iters", "500",
+                    "--weight-decay", "1e-3",
+                    "--w-l1", "1.0",
+                    "--w-fft", "0.1",
+                    "--grad-clip", "0.01",
+                    "--ema-decay", "0.999",
+                    "--amp-dtype", "bf16",
+                    "--log-freq", "100",
+                    "--val-freq", "2500",
+                    "--save-freq", "1000",
+                    "--sync-interval", "300",
+                    "--resume", "auto",
+                    "--push-code",
+                    "--cleanup-resume",
+                    "--swanlab",
+                    "--swanlab-project", "dehaze",
+                    "--swanlab-name", "02_2026_StarIR_MHv2_M6online",
+                    "--swanlab-mode", "online",
+                    "--swanlab-description",
+                    "StarIR-small (3.55M, OTS preset) on MaritimeHazeV2 M6_maritime_wide_online (1.0*L1+0.1*FFT, AdamW lr=1e-3, crop=512, eff_bs=16, 60k iters, Colab A100/H100)",
+                ],
+            }
+        ],
+    }
+
+
+def ensure_initialized() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    if not QUEUE_FILE.is_file():
+        atomic_write_json(QUEUE_FILE, default_queue())
+    q = load_json(QUEUE_FILE, default_queue())
+    st = load_json(
+        STATE_FILE,
+        {
+            "attempt_count": 0,
+            "last_checked": None,
+            "last_usage": None,
+            "last_probe": {},
+            "managed_sessions": {},
+            "consec_short_fails": {},
+        },
+    )
+    st.setdefault("managed_sessions", {})
+    st.setdefault("consec_short_fails", {})
+    return q, st
+
+
+def run_cmd(cmd: List[str], timeout: int = 300) -> Tuple[int, str]:
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
+        return p.returncode, p.stdout.strip()
+    except subprocess.TimeoutExpired as e:
+        out = (e.stdout or "") if isinstance(e.stdout, str) else ""
+        return 124, f"TIMEOUT({timeout}s): {out[-200:]}"
+
+
+def parse_colab_sessions(output: str) -> List[Dict[str, str]]:
+    """Parse output of `colab sessions` into list of {name, endpoint, hardware, raw}."""
+    sessions: List[Dict[str, str]] = []
+    pat = re.compile(r"^\[([^\]]+)\]\s+(\S+)\s+\|\s+Hardware:\s*([^|]+)")
+    for raw_ln in output.splitlines():
+        ln = raw_ln.strip()
+        m = pat.match(ln)
+        if m:
+            sessions.append({
+                "name": m.group(1).strip(),
+                "endpoint": m.group(2).strip(),
+                "hardware": m.group(3).strip().upper(),
+                "raw": ln,
+            })
+    return sessions
+
+
+def get_live_sessions(colab_bin: str) -> Tuple[bool, List[Dict[str, str]], str]:
+    rc, out = run_cmd([colab_bin, "sessions"], timeout=45)
+    if rc != 0:
+        return False, [], out
+    return True, parse_colab_sessions(out), out
+
+
+def get_session_kernel_state(colab_bin: str, session_name: str) -> Tuple[str, str]:
+    """Return ('BUSY'|'IDLE'|'MISSING'|'UNKNOWN', raw_output)."""
+    rc, out = run_cmd([colab_bin, "status", "-s", session_name], timeout=30)
+    if rc != 0:
+        if "not found" in out.lower() or "no session" in out.lower():
+            return "MISSING", out
+        return "UNKNOWN", out
+    m = re.search(r"Status:\s*(BUSY|IDLE)", out, flags=re.IGNORECASE)
+    if m:
+        return m.group(1).upper(), out
+    return "UNKNOWN", out
+
+
+def get_usage_summary(colab_bin: str) -> str:
+    rc, out = run_cmd([colab_bin, "usage"], timeout=30)
+    if rc != 0:
+        return "unavailable"
+    return " | ".join(ln.strip() for ln in out.splitlines() if ln.strip())
+
+
+def remote_done_exists(remote_base: str, run_name: str) -> Optional[bool]:
+    """Return True if DONE.json exists on Drive B, False if confirmed absent, None if rclone unavailable."""
+    rclone_bin = get_rclone_bin()
+    if not rclone_bin or not RCLONE_CONF.is_file():
+        return None
+    rc, out = run_cmd(
+        [rclone_bin, "lsf", f"{remote_base}/output/{run_name}/DONE.json", "--config", str(RCLONE_CONF), "--retries", "2"],
+        timeout=25,
+    )
+    if rc == 0 and "DONE.json" in out:
+        return True
+    if "directory not found" in out.lower() or "object not found" in out.lower() or (rc == 0 and not out.strip()):
+        return False
+    return False
+
+
+def remote_latest_step(remote_base: str, run_name: str) -> str:
+    """Best-effort fetch of latest logged step / best PSNR from Drive B."""
+    rclone_bin = get_rclone_bin()
+    if not rclone_bin or not RCLONE_CONF.is_file():
+        return "n/a"
+    if remote_done_exists(remote_base, run_name):
+        return "DONE"
+    for rel in ("train/loss.csv", "stage1_base/loss_stage1.csv"):
+        rc, out = run_cmd(
+            [rclone_bin, "cat", f"{remote_base}/output/{run_name}/{rel}", "--config", str(RCLONE_CONF), "--retries", "1"],
+            timeout=20,
+        )
+        if rc == 0 and out.strip():
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip() and not ln.startswith("step,")]
+            if lines:
+                cols = lines[-1].split(",")
+                return f"step {cols[0]} (loss={cols[1]})"
+    return "not started"
+
+
+def launch_job_on_session(
+    colab_bin: str,
+    repo_dir: Path,
+    job: Dict[str, Any],
+    gpu_label: str,
+) -> Dict[str, Any]:
+    """Upload secrets/runner and spawn a detached, lid-close-safe kernel execution."""
+    session = job["session_name"]
+    model = job["model"]
+    run_name = job["run_name"]
+    extra_args = list(job.get("extra_args", []))
+
+    if not RCLONE_CONF.is_file():
+        raise RuntimeError(f"Missing rclone config: {RCLONE_CONF}")
+
+    rc, out = run_cmd([colab_bin, "upload", "-s", session, str(RCLONE_CONF), "/tmp/rclone_b.conf"], timeout=60)
+    if rc != 0:
+        raise RuntimeError(f"Failed uploading rclone.conf: {out}")
+
+    if SWANLAB_NETRC.is_file() and SWANLAB_NETRC.stat().st_size > 0:
+        rc_sw, out_sw = run_cmd([colab_bin, "upload", "-s", session, str(SWANLAB_NETRC), "/tmp/swanlab_netrc"], timeout=60)
+        if rc_sw != 0:
+            log_line(f"WARNING: Failed uploading SwanLab .netrc (will fallback to offline if needed): {out_sw}")
+
+    runner_local = repo_dir / "colab" / "colab_train_runner.py"
+    if runner_local.is_file():
+        rc_r, out_r = run_cmd([colab_bin, "upload", "-s", session, str(runner_local), "/content/colab_train_runner.py"], timeout=60)
+        if rc_r != 0:
+            log_line(f"WARNING: Failed uploading colab_train_runner.py (remote git clone fallback): {out_r}")
+
+    _, url_out = run_cmd([colab_bin, "url", "-s", session], timeout=20)
+    colab_url = url_out.splitlines()[-1].strip() if url_out.strip() else ""
+
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_log = LOG_DIR / f"{run_name}_{gpu_label}_{ts}.log"
+    wrapper_sh = LOG_DIR / f"_exec_{run_name}_{ts}.sh"
+    wrapper_code = f"""#!/usr/bin/env bash
+set -euo pipefail
+COLAB_BIN={shlex.quote(colab_bin)}
+SESSION={shlex.quote(session)}
+MODEL_ID={shlex.quote(model)}
+RUN_NAME={shlex.quote(run_name)}
+EXTRA_ARGS_JSON={shlex.quote(json.dumps(extra_args))}
+
+cleanup() {{
+  local rc=$?
+  echo ""
+  echo "[wrapper $(date '+%Y-%m-%d %H:%M:%S')] colab exec exited rc=${{rc}}"
+  if [[ "${{rc}}" == "0" ]]; then
+    echo "[wrapper] Clean exit (rc=0); stopping session '${{SESSION}}'..."
+    "${{COLAB_BIN}}" stop -s "${{SESSION}}" || true
+  else
+    st="$("${{COLAB_BIN}}" status -s "${{SESSION}}" 2>&1 || true)"
+    echo "[wrapper] Remote status check: ${{st}}"
+    if echo "${{st}}" | grep -qi "BUSY"; then
+      echo "[wrapper] Remote kernel still BUSY (Mac slept or transient websocket drop); keeping '${{SESSION}}' alive!"
+    else
+      echo "[wrapper] Remote kernel is IDLE/gone after exit (rc=${{rc}}); stopping '${{SESSION}}' to save CU..."
+      "${{COLAB_BIN}}" stop -s "${{SESSION}}" || true
+    fi
+  fi
+  exit "${{rc}}"
+}}
+trap cleanup EXIT
+
+echo "[wrapper $(date '+%Y-%m-%d %H:%M:%S')] Submitting ${{MODEL_ID}} / ${{RUN_NAME}} to ${{SESSION}} ({gpu_label})..."
+"${{COLAB_BIN}}" exec -s "${{SESSION}}" --timeout 0 \\
+  --env "MODEL_ID=${{MODEL_ID}}" \\
+  --env "RUN_NAME=${{RUN_NAME}}" \\
+  --env "EXTRA_ARGS_JSON=${{EXTRA_ARGS_JSON}}" << 'PYEOF'
+import json, os, subprocess, sys
+from pathlib import Path
+
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+os.environ["PYTHONUNBUFFERED"] = "1"
+os.chmod("/tmp/rclone_b.conf", 0o600)
+if Path("/tmp/swanlab_netrc").is_file():
+    os.chmod("/tmp/swanlab_netrc", 0o600)
+
+runner = Path("/content/colab_train_runner.py")
+if not runner.is_file():
+    repo = Path("/content/DehazeBench")
+    if not (repo / ".git").is_dir():
+        subprocess.run(["git", "clone", "--depth", "1", "https://github.com/xie-xyh/DehazeBench.git", str(repo)], check=True)
+    runner = repo / "colab" / "colab_train_runner.py"
+
+model_id = os.environ["MODEL_ID"]
+run_name = os.environ["RUN_NAME"]
+extra = json.loads(os.environ.get("EXTRA_ARGS_JSON", "[]"))
+cmd = [sys.executable, "-u", str(runner), "--model", model_id, "--run-name", run_name] + extra
+remote_log = Path(f"/content/{{run_name}}_runner.log")
+rc = 1
+try:
+    with open(remote_log, "a", encoding="utf-8") as lf:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        assert p.stdout is not None
+        for line in p.stdout:
+            print(line, end="", flush=True)
+            lf.write(line)
+            lf.flush()
+        rc = p.wait()
+finally:
+    Path("/tmp/swanlab_netrc").unlink(missing_ok=True)
+    if rc == 0:
+        Path("/tmp/rclone_b.conf").unlink(missing_ok=True)
+        try:
+            from google.colab import runtime
+            print("[colab] Clean completion; calling runtime.unassign()...", flush=True)
+            runtime.unassign()
+        except Exception:
+            pass
+sys.exit(rc)
+PYEOF
+"""
+    wrapper_sh.write_text(wrapper_code, encoding="utf-8")
+    os.chmod(wrapper_sh, 0o700)
+
+    with open(run_log, "wb") as lf, open("/dev/null", "rb") as dn:
+        proc = subprocess.Popen(
+            ["/bin/bash", str(wrapper_sh)],
+            stdin=dn,
+            stdout=lf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+    # Confirm the remote Jupyter kernel actually became BUSY (survives lid close!)
+    kstate = "UNKNOWN"
+    for _ in range(5):
+        time.sleep(3)
+        kstate, _ = get_session_kernel_state(colab_bin, session)
+        if kstate == "BUSY":
+            break
+
+    return {
+        "session_name": session,
+        "gpu": gpu_label,
+        "job_id": job["id"],
+        "model": model,
+        "run_name": run_name,
+        "launched_at": now_iso(),
+        "launched_ts": now_ts(),
+        "local_pid": proc.pid,
+        "local_log": str(run_log),
+        "remote_log": f"/content/{run_name}_runner.log",
+        "colab_url": colab_url,
+        "initial_kernel_state": kstate,
+    }
+
+
+def cmd_tick(args: argparse.Namespace) -> int:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock_fh = open(LOCK_FILE, "w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log_line("[tick] Another watcher tick is already running (lock held); skipping.")
+        return 0
+
+    try:
+        lock_fh.write(f"{os.getpid()} {now_iso()}\n")
+        lock_fh.flush()
+        return _run_tick_locked(dry_run=args.dry_run)
+    finally:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+        lock_fh.close()
+
+
+def _run_tick_locked(dry_run: bool = False) -> int:
+    q, st = ensure_initialized()
+    remote_base = q.get("rclone_remote", RCLONE_REMOTE)
+    repo_dir = Path(q.get("repo_dir", str(REPO_ROOT)))
+    colab_bin = get_colab_bin()
+
+    ok, live_sessions, raw_sess = get_live_sessions(colab_bin)
+    if not ok:
+        msg = f"colab sessions failed: {raw_sess[:180]}"
+        log_line(f"[tick] ERROR: {msg}")
+        if any(code in raw_sess for code in ("401", "403", "Unauthorized", "Forbidden", "token")):
+            notify_macos("Colab Auth Expired", "Re-authenticate `colab` CLI on Mac.")
+        return 1
+
+    usage = get_usage_summary(colab_bin)
+    st["last_checked"] = now_iso()
+    st["last_usage"] = usage
+
+    live_by_name = {s["name"]: s for s in live_sessions}
+    jobs_by_id = {j["id"]: j for j in q.get("jobs", [])}
+    managed = st.get("managed_sessions", {})
+
+    # 1. REAP managed sessions (runs EVEN when PAUSE is active to guarantee zero idle CU burn!)
+    for sname in list(managed.keys()):
+        info = managed[sname]
+        jid = info.get("job_id", "")
+        rname = info.get("run_name", jid)
+        launched_ts = float(info.get("launched_ts", 0.0))
+        age_sec = now_ts() - launched_ts
+        done = remote_done_exists(remote_base, rname)
+
+        if sname not in live_by_name:
+            # Session already ended on server (completed + unassign, 12h timeout, or user stopped)
+            if done:
+                log_line(f"[reap] Managed session '{sname}' ended and DONE.json verified -> marking '{rname}' completed!")
+                if jid in jobs_by_id:
+                    jobs_by_id[jid]["status"] = "completed"
+                    jobs_by_id[jid]["completed_at"] = now_iso()
+                st["consec_short_fails"].pop(jid, None)
+                notify_macos("Colab Training Completed", f"{rname} finished cleanly and GPU was released.")
+            else:
+                log_line(f"[reap] Managed session '{sname}' gone after {age_sec/60:.1f}m (no DONE.json yet).")
+                if age_sec < SHORT_RUN_FAIL_SEC:
+                    cnt = int(st["consec_short_fails"].get(jid, 0)) + 1
+                    st["consec_short_fails"][jid] = cnt
+                    if cnt >= MAX_CONSEC_SHORT_FAILS and not dry_run:
+                        PAUSE_FILE.write_text(f"Auto-paused at {now_iso()}: {rname} exited <{SHORT_RUN_FAIL_SEC}s {cnt}x.\n")
+                        log_line(f"[safety] Auto-PAUSED after {cnt} consecutive short failures on '{rname}'!")
+                        notify_macos("Colab Watcher Auto-Paused", f"{rname} failed {cnt}x quickly. Check logs.")
+                else:
+                    st["consec_short_fails"][jid] = 0
+                if jid in jobs_by_id and jobs_by_id[jid].get("status") == "running":
+                    jobs_by_id[jid]["status"] = "pending" if jobs_by_id[jid].get("auto_resume", True) else "stopped"
+            if not dry_run:
+                managed.pop(sname, None)
+            continue
+
+        # Session is still alive on Colab server
+        kstate, _ = get_session_kernel_state(colab_bin, sname)
+        if done:
+            log_line(f"[reap] DONE.json detected for '{rname}' while '{sname}' ({kstate}) is still alive -> stopping GPU!")
+            if not dry_run:
+                run_cmd([colab_bin, "stop", "-s", sname], timeout=45)
+                managed.pop(sname, None)
+                live_by_name.pop(sname, None)
+                if jid in jobs_by_id:
+                    jobs_by_id[jid]["status"] = "completed"
+                    jobs_by_id[jid]["completed_at"] = now_iso()
+                st["consec_short_fails"].pop(jid, None)
+                notify_macos("Colab Training Completed", f"{rname} DONE! Stopped '{sname}'.")
+        elif kstate == "IDLE" and age_sec >= REAP_GRACE_SEC:
+            log_line(f"[reap] Managed session '{sname}' is IDLE after {age_sec/60:.1f}m (no DONE.json) -> stopping to prevent idle CU burn!")
+            if not dry_run:
+                run_cmd([colab_bin, "stop", "-s", sname], timeout=45)
+                managed.pop(sname, None)
+                live_by_name.pop(sname, None)
+                if age_sec < SHORT_RUN_FAIL_SEC:
+                    cnt = int(st["consec_short_fails"].get(jid, 0)) + 1
+                    st["consec_short_fails"][jid] = cnt
+                    if cnt >= MAX_CONSEC_SHORT_FAILS:
+                        PAUSE_FILE.write_text(f"Auto-paused at {now_iso()}: {rname} went IDLE <{SHORT_RUN_FAIL_SEC}s {cnt}x.\n")
+                        log_line(f"[safety] Auto-PAUSED after {cnt} consecutive short failures on '{rname}'!")
+                        notify_macos("Colab Watcher Auto-Paused", f"{rname} crashed {cnt}x quickly. Check {info.get('local_log')}")
+                else:
+                    st["consec_short_fails"][jid] = 0
+                if jid in jobs_by_id:
+                    jobs_by_id[jid]["status"] = "pending" if jobs_by_id[jid].get("auto_resume", True) else "stopped"
+                notify_macos("Colab Idle GPU Released", f"Stopped IDLE '{sname}' ({rname}) after {age_sec/60:.0f}m.")
+
+    # 2. ACTIVE GUARD: do not open duplicate GPU if any managed session or high-tier GPU is active
+    if managed:
+        for sname, info in managed.items():
+            age_h = (now_ts() - float(info.get("launched_ts", now_ts()))) / 3600.0
+            log_line(f"[tick] ACTIVE '{sname}' ({info.get('gpu')}) running '{info.get('run_name')}' for {age_h:.2f}h | {usage}")
+        if not dry_run:
+            atomic_write_json(QUEUE_FILE, q)
+            atomic_write_json(STATE_FILE, st)
+        return 0
+
+    for s in live_sessions:
+        if s["hardware"] in ("A100", "H100", "G4"):
+            log_line(f"[tick] Unmanaged high-tier session already active: {s['raw']} -> skipping probe to avoid duplicate CU burn.")
+            if not dry_run:
+                atomic_write_json(STATE_FILE, st)
+            return 0
+
+    # 3. PAUSE GUARD
+    if PAUSE_FILE.is_file():
+        reason = PAUSE_FILE.read_text(encoding="utf-8").strip() or "manual pause"
+        log_line(f"[tick] PAUSED ({reason}). Reap check done; skipping probe. | {usage}")
+        if not dry_run:
+            atomic_write_json(QUEUE_FILE, q)
+            atomic_write_json(STATE_FILE, st)
+        return 0
+
+    # 4. SELECT NEXT PENDING JOB (auto-skipping any with DONE.json on Drive B)
+    next_job: Optional[Dict[str, Any]] = None
+    for j in q.get("jobs", []):
+        if not j.get("enabled", True):
+            continue
+        if j.get("status") in ("completed", "stopped"):
+            continue
+        if remote_done_exists(remote_base, j["run_name"]):
+            log_line(f"[queue] '{j['run_name']}' already has DONE.json on Drive B -> marking completed.")
+            j["status"] = "completed"
+            j["completed_at"] = now_iso()
+            continue
+        next_job = j
+        break
+
+    if next_job is None:
+        log_line(f"[tick] Queue empty (all enabled jobs completed). Nothing to probe. | {usage}")
+        if not dry_run:
+            atomic_write_json(QUEUE_FILE, q)
+            atomic_write_json(STATE_FILE, st)
+        return 0
+
+    gpu_priority = [str(g).upper() for g in next_job.get("gpu_priority", ["A100", "H100"])]
+    session_name = next_job.get("session_name") or f"dehaze-{next_job['model'][:8].lower()}"
+    next_job["session_name"] = session_name
+
+    if dry_run:
+        log_line(
+            f"[dry-run] Would probe {gpu_priority} for job '{next_job['run_name']}' "
+            f"(model={next_job['model']}, session={session_name}) | "
+            f"rclone_conf={'OK' if RCLONE_CONF.is_file() else 'MISSING'} | "
+            f"swanlab_netrc={'OK' if SWANLAB_NETRC.is_file() else 'MISSING'} | {usage}"
+        )
+        return 0
+
+    # 5. STRICT GPU PROBE (only gpu_priority, 1 call per GPU since colab new retries internally ~195s)
+    st["attempt_count"] = int(st.get("attempt_count", 0)) + 1
+    attempt = st["attempt_count"]
+    probe_results: Dict[str, str] = {}
+    allocated_gpu: Optional[str] = None
+    t0 = now_ts()
+
+    for gpu in gpu_priority:
+        cmd = [colab_bin, "new", "-s", session_name, "--gpu", gpu]
+        if next_job.get("high_mem", False):
+            cmd.append("--high-mem")
+        log_line(f"[probe #{attempt}] Trying {gpu} (session='{session_name}', job='{next_job['run_name']}')...")
+        rc, out = run_cmd(cmd, timeout=260)
+        if rc == 0:
+            allocated_gpu = gpu
+            probe_results[gpu] = "acquired"
+            log_line(f"[probe #{attempt}] SUCCESS! Allocated {gpu} for '{session_name}'!")
+            break
+        short = " ".join(out.splitlines()[-2:])[:160]
+        probe_results[gpu] = f"failed(rc={rc}): {short}"
+        if any(code in out for code in ("401", "403", "Unauthorized", "Forbidden")):
+            notify_macos("Colab Auth Error", f"Auth failed probing {gpu}. Check `colab whoami`.")
+            break
+
+    st["last_probe"] = {
+        "attempt": attempt,
+        "at": now_iso(),
+        "duration_sec": round(now_ts() - t0, 1),
+        "job": next_job["run_name"],
+        "results": probe_results,
+        "allocated": allocated_gpu,
+    }
+
+    if allocated_gpu is None:
+        log_line(f"[probe #{attempt}] Unavailable ({probe_results}) in {now_ts()-t0:.0f}s | {usage}")
+        atomic_write_json(QUEUE_FILE, q)
+        atomic_write_json(STATE_FILE, st)
+        return 0
+
+    # 6. LAUNCH LID-CLOSE-SAFE TRAINING
+    try:
+        launch_info = launch_job_on_session(colab_bin, repo_dir, next_job, allocated_gpu)
+        managed[session_name] = launch_info
+        next_job["status"] = "running"
+        next_job["last_launched_at"] = launch_info["launched_at"]
+        next_job["last_gpu"] = allocated_gpu
+        atomic_write_json(QUEUE_FILE, q)
+        atomic_write_json(STATE_FILE, st)
+        log_line(
+            f"[launch] Started '{next_job['run_name']}' on {allocated_gpu} "
+            f"(kernel={launch_info['initial_kernel_state']}, pid={launch_info['local_pid']}, "
+            f"log={launch_info['local_log']}, url={launch_info['colab_url']})"
+        )
+        notify_macos(
+            f"Colab {allocated_gpu} Training Started",
+            f"{next_job['run_name']} launched (kernel {launch_info['initial_kernel_state']}). Safe to close Mac lid.",
+        )
+        return 0
+    except Exception as e:
+        log_line(f"[launch] ERROR launching '{next_job['run_name']}' on {allocated_gpu}: {e} -> stopping session to prevent idle burn!")
+        run_cmd([colab_bin, "stop", "-s", session_name], timeout=45)
+        notify_macos("Colab Launch Failed (Stopped)", f"Released {allocated_gpu} '{session_name}': {str(e)[:80]}")
+        atomic_write_json(QUEUE_FILE, q)
+        atomic_write_json(STATE_FILE, st)
+        return 1
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    q, st = ensure_initialized()
+    remote_base = q.get("rclone_remote", RCLONE_REMOTE)
+    colab_bin = get_colab_bin()
+
+    # launchd status
+    rc_ld, out_ld = run_cmd(["launchctl", "list", PLIST_LABEL], timeout=10)
+    daemon_state = "RUNNING (loaded in launchd)" if rc_ld == 0 else "STOPPED (not loaded)"
+    if not PLIST_PATH.is_file():
+        daemon_state = "NOT INSTALLED"
+
+    paused = PAUSE_FILE.is_file()
+    pause_msg = PAUSE_FILE.read_text(encoding="utf-8").strip() if paused else "no"
+
+    print("=== DehazeBench Local Colab Pipeline Status ===")
+    print(f"Daemon     : {daemon_state} ({PLIST_LABEL})")
+    print(f"Paused     : {'YES - ' + pause_msg if paused else 'NO (active)'}")
+    print(f"Auth files : rclone={'OK' if RCLONE_CONF.is_file() else 'MISSING'} | swanlab={'OK' if SWANLAB_NETRC.is_file() else 'MISSING'}")
+    print(f"Usage      : {get_usage_summary(colab_bin)}")
+
+    ok, live, raw_s = get_live_sessions(colab_bin)
+    print(f"Sessions   : {len(live)} live" if ok else f"Sessions   : ERROR ({raw_s[:100]})")
+    for s in live:
+        kstate, _ = get_session_kernel_state(colab_bin, s["name"]) if s["name"] != "?" else ("ORPHAN", "")
+        tag = " [managed]" if s["name"] in st.get("managed_sessions", {}) else ""
+        print(f"  - {s['raw']} | Kernel={kstate}{tag}")
+
+    lp = st.get("last_probe") or {}
+    if lp:
+        print(f"Last Probe : #{lp.get('attempt')} @ {lp.get('at')} ({lp.get('duration_sec')}s) -> allocated={lp.get('allocated')} | {lp.get('results')}")
+    elif st.get("last_checked"):
+        print(f"Last Check : {st.get('last_checked')}")
+
+    print(f"\nQueue ({QUEUE_FILE}):")
+    for i, j in enumerate(q.get("jobs", []), 1):
+        en = "on" if j.get("enabled", True) else "off"
+        gpus = ">".join(j.get("gpu_priority", ["A100", "H100"]))
+        prog = remote_latest_step(remote_base, j["run_name"]) if not args.fast else "(skipped --fast)"
+        print(f"  {i}. [{j.get('status','pending'):9s}] ({en:3s}) {j['run_name']} | model={j['model']} | gpus={gpus} | drive={prog}")
+    return 0
+
+
+def cmd_enqueue(args: argparse.Namespace) -> int:
+    q, _ = ensure_initialized()
+    extra = list(args.extra)
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+
+    # Build clean defaults if user didn't pass core flags
+    has_flag = lambda fl: any(x == fl for x in extra)
+    if not has_flag("--total-iters") and not has_flag("--stage1-iters"):
+        extra += ["--total-iters", str(args.iters)]
+    if not has_flag("--crop-size"):
+        extra += ["--crop-size", str(args.crop_size)]
+    if not has_flag("--batch-size") and not has_flag("--auto-vram-batch"):
+        extra += ["--auto-vram-batch"]
+    if not has_flag("--amp-dtype"):
+        extra += ["--amp-dtype", args.amp_dtype]
+    if not has_flag("--resume"):
+        extra += ["--resume", "auto"]
+    if not has_flag("--sync-interval"):
+        extra += ["--sync-interval", "300"]
+    if not has_flag("--cleanup-resume") and not has_flag("--no-cleanup-resume"):
+        extra += ["--cleanup-resume"]
+    if not has_flag("--push-code") and not has_flag("--no-push-code"):
+        extra += ["--push-code"]
+    if args.swanlab and not has_flag("--swanlab") and not has_flag("--no-swanlab"):
+        extra += ["--swanlab", "--swanlab-project", args.swanlab_project, "--swanlab-name", args.run_name, "--swanlab-mode", "online"]
+
+    gpus = [g.strip().upper() for g in args.gpus.split(",") if g.strip()]
+    bad = [g for g in gpus if g not in ("A100", "H100", "G4", "L4", "T4")]
+    if bad:
+        raise ValueError(f"Unsupported GPU(s): {bad}")
+
+    sess = args.session or ("dehaze-" + re.sub(r"[^a-z0-9]+", "-", args.model.lower()).strip("-")[:18])
+    entry = {
+        "id": args.run_name,
+        "model": args.model,
+        "run_name": args.run_name,
+        "session_name": sess,
+        "gpu_priority": gpus,
+        "high_mem": bool(args.high_mem),
+        "enabled": True,
+        "auto_resume": not args.no_auto_resume,
+        "status": "pending",
+        "extra_args": extra,
+    }
+    jobs = q.setdefault("jobs", [])
+    replaced = False
+    for i, old in enumerate(jobs):
+        if old.get("id") == entry["id"] or old.get("run_name") == entry["run_name"]:
+            jobs[i] = entry
+            replaced = True
+            break
+    if not replaced:
+        jobs.append(entry)
+    atomic_write_json(QUEUE_FILE, q)
+    print(f"[queue] {'Updated' if replaced else 'Added'} job '{args.run_name}' (model={args.model}, gpus={gpus}, session={sess}).")
+    return 0
+
+
+def cmd_queue_list(_args: argparse.Namespace) -> int:
+    q, _ = ensure_initialized()
+    print(json.dumps(q, indent=2, ensure_ascii=False))
+    return 0
+
+
+def write_launchd_plist(interval_sec: int) -> None:
+    PLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    py = sys.executable
+    script = str(Path(__file__).resolve())
+    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{PLIST_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{py}</string>
+    <string>-u</string>
+    <string>{script}</string>
+    <string>tick</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>{int(interval_sec)}</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>{Path.home()}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>{LOG_DIR}/launchd_stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>{LOG_DIR}/launchd_stderr.log</string>
+</dict>
+</plist>
+"""
+    PLIST_PATH.write_text(plist, encoding="utf-8")
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    ensure_initialized()
+    uid = os.getuid()
+    domain = f"gui/{uid}"
+    act = args.action
+    if act == "install":
+        write_launchd_plist(args.interval)
+        print(f"[watch] Installed LaunchAgent plist -> {PLIST_PATH} (interval={args.interval}s, not started yet).")
+        print("[watch] Start with: ./colab/dcolab watch start")
+        return 0
+    if act == "start":
+        write_launchd_plist(args.interval)
+        subprocess.run(["launchctl", "bootout", f"{domain}/{PLIST_LABEL}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        rc, out = run_cmd(["launchctl", "bootstrap", domain, str(PLIST_PATH)], timeout=15)
+        if rc != 0:
+            # Fallback for older macOS launchctl
+            rc, out = run_cmd(["launchctl", "load", "-w", str(PLIST_PATH)], timeout=15)
+        if rc != 0:
+            print(f"[watch] ERROR starting LaunchAgent: {out}", file=sys.stderr)
+            return rc
+        print(f"[watch] Started {PLIST_LABEL} (every {args.interval}s, zero LLM tokens). Log: {LOG_DIR}/daemon.log")
+        return 0
+    if act == "stop":
+        subprocess.run(["launchctl", "bootout", f"{domain}/{PLIST_LABEL}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        subprocess.run(["launchctl", "unload", str(PLIST_PATH)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        print(f"[watch] Stopped {PLIST_LABEL}.")
+        return 0
+    if act == "logs":
+        lf = LOG_DIR / "daemon.log"
+        if not lf.is_file():
+            print(f"[watch] No log yet at {lf}")
+            return 0
+        lines = lf.read_text(encoding="utf-8").splitlines()
+        print("\n".join(lines[-args.lines:]))
+        return 0
+    return 1
+
+
+def cmd_pause(args: argparse.Namespace) -> int:
+    ensure_initialized()
+    reason = args.reason or f"Paused manually at {now_iso()}"
+    PAUSE_FILE.write_text(reason + "\n", encoding="utf-8")
+    print(f"[pause] Probing PAUSED ({reason}). Idle-session reaping stays active.")
+    return 0
+
+
+def cmd_resume(_args: argparse.Namespace) -> int:
+    q, st = ensure_initialized()
+    PAUSE_FILE.unlink(missing_ok=True)
+    st["consec_short_fails"] = {}
+    atomic_write_json(STATE_FILE, st)
+    print("[resume] Probing RESUMED (crash-loop counters reset).")
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    q, st = ensure_initialized()
+    colab_bin = get_colab_bin()
+    if not args.no_pause:
+        PAUSE_FILE.write_text(f"Manual stop at {now_iso()} (run `./colab/dcolab resume` to resume polling).\n", encoding="utf-8")
+    if args.session:
+        rc, out = run_cmd([colab_bin, "stop", "-s", args.session], timeout=45)
+        print(out)
+        st["managed_sessions"].pop(args.session, None)
+    else:
+        rc, out = run_cmd([colab_bin, "stop", "--all"], timeout=60)
+        print(out)
+        st["managed_sessions"].clear()
+    atomic_write_json(STATE_FILE, st)
+    _, out_s = run_cmd([colab_bin, "sessions"], timeout=30)
+    print(out_s)
+    if not args.no_pause:
+        print("[stop] Auto-paused queue so daemon won't immediately re-allocate. Run `./colab/dcolab resume` when ready.")
+    return rc
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="DehazeBench zero-token Colab A100+ watcher & queue")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_tick = sub.add_parser("tick", help="Run one probe/reap cycle")
+    p_tick.add_argument("--dry-run", action="store_true", default=False)
+    p_tick.set_defaults(fn=cmd_tick)
+
+    p_st = sub.add_parser("status", help="Show live dashboard")
+    p_st.add_argument("--fast", action="store_true", default=False, help="Skip Drive B CSV step check")
+    p_st.set_defaults(fn=cmd_status)
+
+    p_enq = sub.add_parser("enqueue", help="Add or update a job in queue.json")
+    p_enq.add_argument("model", help="Repo folder under repos/, e.g. 02_2026_StarIR")
+    p_enq.add_argument("run_name", help="Output folder name under gdrive_b:DehazeBench/output/")
+    p_enq.add_argument("--gpus", default="A100,H100", help="Comma-separated GPU priority (default: A100,H100)")
+    p_enq.add_argument("--session", default="", help="Colab session name")
+    p_enq.add_argument("--iters", type=int, default=60000)
+    p_enq.add_argument("--crop-size", type=int, default=512)
+    p_enq.add_argument("--amp-dtype", default="bf16", choices=["bf16", "fp16", "fp32"])
+    p_enq.add_argument("--high-mem", action="store_true", default=False)
+    p_enq.add_argument("--no-auto-resume", action="store_true", default=False)
+    p_enq.add_argument("--swanlab", action="store_true", default=True)
+    p_enq.add_argument("--no-swanlab", action="store_false", dest="swanlab")
+    p_enq.add_argument("--swanlab-project", default="dehaze")
+    p_enq.add_argument("extra", nargs=argparse.REMAINDER)
+    p_enq.set_defaults(fn=cmd_enqueue)
+
+    p_q = sub.add_parser("queue", help="Print queue.json")
+    p_q.set_defaults(fn=cmd_queue_list)
+
+    p_w = sub.add_parser("watch", help="Manage macOS launchd LaunchAgent")
+    p_w.add_argument("action", choices=["install", "start", "stop", "logs"])
+    p_w.add_argument("--interval", type=int, default=600, help="Seconds between ticks (default: 600 = 10 min)")
+    p_w.add_argument("--lines", type=int, default=40)
+    p_w.set_defaults(fn=cmd_watch)
+
+    p_p = sub.add_parser("pause", help="Pause GPU probing (reaping stays active)")
+    p_p.add_argument("reason", nargs="?", default="")
+    p_p.set_defaults(fn=cmd_pause)
+
+    p_r = sub.add_parser("resume", help="Resume GPU probing")
+    p_r.set_defaults(fn=cmd_resume)
+
+    p_stop = sub.add_parser("stop", help="Stop Colab session(s) immediately")
+    p_stop.add_argument("session", nargs="?", default="")
+    p_stop.add_argument("--no-pause", action="store_true", default=False)
+    p_stop.set_defaults(fn=cmd_stop)
+
+    args = ap.parse_args()
+    return int(args.fn(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
