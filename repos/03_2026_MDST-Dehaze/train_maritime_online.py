@@ -113,6 +113,8 @@ def setup_logger(log_file: Path) -> logging.Logger:
 
 
 def set_seed(seed: int) -> None:
+    cv2.setNumThreads(0)
+    cv2.ocl.setUseOpenCL(False)
     os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
     np.random.seed(seed)
@@ -123,7 +125,8 @@ def set_seed(seed: int) -> None:
 
 def make_worker_init_fn(base_seed: int):
     def _init_fn(worker_id: int) -> None:
-        cv2.setNumThreads(1)
+        cv2.setNumThreads(0)
+        cv2.ocl.setUseOpenCL(False)
         w_seed = (base_seed + worker_id * 10007 + int.from_bytes(os.urandom(4), "little")) % (2**32)
         random.seed(w_seed)
         np.random.seed(w_seed)
@@ -468,7 +471,8 @@ class ClearImageCropDataset(Dataset):
         return len(self.clear_paths) * self.enlarge_ratio
 
     def __getitem__(self, index: int) -> torch.Tensor:
-        cv2.setNumThreads(1)
+        cv2.setNumThreads(0)
+        cv2.ocl.setUseOpenCL(False)
         p = self.clear_paths[index % len(self.clear_paths)]
         rgb = _read_rgb_u8(p)
         patch = _resize_and_random_crop(rgb, self.crop_size, self.short_range, use_hflip=self.use_hflip)
@@ -498,7 +502,8 @@ class UnpairedClearHazeDataset(Dataset):
         return len(self.clear_paths) * self.enlarge_ratio
 
     def __getitem__(self, index: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        cv2.setNumThreads(1)
+        cv2.setNumThreads(0)
+        cv2.ocl.setUseOpenCL(False)
         cp = self.clear_paths[index % len(self.clear_paths)]
         sp = self.style_paths[random.randint(0, len(self.style_paths) - 1)]
         c_rgb = _resize_and_random_crop(_read_rgb_u8(cp), self.crop_size, self.short_range, use_hflip=self.use_hflip)
@@ -569,7 +574,8 @@ class H2CTrainDataset(Dataset):
         return _u8_hwc_to_tensor(rgb)
 
     def __getitem__(self, index: int) -> Tuple[torch.Tensor, torch.Tensor, int, torch.Tensor]:
-        cv2.setNumThreads(1)
+        cv2.setNumThreads(0)
+        cv2.ocl.setUseOpenCL(False)
         use_m6 = (
             self.haze_source == "m6"
             or (self.haze_source == "hybrid" and random.random() < self.m6_prob)

@@ -144,6 +144,8 @@ def setup_logger(log_file: Path) -> logging.Logger:
 
 
 def set_seed(seed: int) -> None:
+    cv2.setNumThreads(0)
+    cv2.ocl.setUseOpenCL(False)
     os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
     np.random.seed(seed)
@@ -154,7 +156,8 @@ def set_seed(seed: int) -> None:
 
 def make_worker_init_fn(base_seed: int):
     def _init_fn(worker_id: int) -> None:
-        cv2.setNumThreads(1)
+        cv2.setNumThreads(0)
+        cv2.ocl.setUseOpenCL(False)
         # Mix OS entropy so resume/epochs never replay identical crop/resize sequences
         w_seed = (base_seed + worker_id * 10007 + int.from_bytes(os.urandom(4), "little")) % (2**32)
         random.seed(w_seed)
