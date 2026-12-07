@@ -105,6 +105,8 @@ def setup_logger(log_file: Path) -> logging.Logger:
 
 
 def set_seed(seed: int) -> None:
+    cv2.setNumThreads(0)
+    cv2.ocl.setUseOpenCL(False)
     os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
     np.random.seed(seed)
@@ -1312,6 +1314,7 @@ def run_stage2_lora(
     arch_json = s2_dir / "architecture_gates.json"
     resume_path = resume_dir / "stage2_resume_latest.pth"
     best_lora_path = ckpt_dir / "LoRA_best.pth"
+    best_clip_lora_path = ckpt_dir / "LoRA_best_clip.pth"
     final_lora_path = ckpt_dir / "LoRA_final.pth"
 
     clip_model, text_features = load_clip_vit_b32(Path(args.clip_dir), device, logger)
@@ -1381,6 +1384,7 @@ def run_stage2_lora(
     switched = False
     selected_submodules: Optional[List[str]] = None
     best_score = -1e9
+    best_clip_loss = 1e9
     arch_history: Dict[str, Dict[str, Dict[str, float]]] = {}
 
     if args.resume != "none" and resume_path.exists():
@@ -1493,19 +1497,6 @@ def run_stage2_lora(
         arch_history[f"epoch_{epoch}"] = gates
         arch_json.write_text(json.dumps(arch_history, indent=2), encoding="utf-8")
 
-        # Validate on synthetic val_fast200 + real_hazy/val
-        syn_psnr, syn_ssim = evaluate_paired(lora_model, syn_val_loader, device)
-        save_vis = args.save_val_samples and (epoch == 1 or epoch == search_epochs or epoch % 5 == 0 or epoch == total_epochs)
-        real_stats = evaluate_real_hazy(
-            lora_model,
-            real_val_loader,
-            device,
-            clip_model=clip_model,
-            text_features=text_features,
-            sample_dir=(sample_dir / f"epoch_{epoch:02d}") if save_vis else None,
-            max_samples_save=6,
-        )
-
         # Build dual-key LoRA checkpoint (compatible with BOTH BiLaLoRA_Eval and BiLaLoRA_Test/infer_worker)
         if switched and selected_submodules is not None:
             active_layers = list(selected_submodules)
@@ -1527,6 +1518,37 @@ def run_stage2_lora(
             "nas_lora_config": cfg_dict,
         }
 
+        val_freq = max(1, int(getattr(args, "lora_val_freq", 1)))
+        do_val = (
+            epoch == 1
+            or epoch == search_epochs
+            or epoch == search_epochs + 1
+            or epoch % val_freq == 0
+            or epoch == total_epochs
+        )
+        mode_str = "finetune" if switched else "bilevel"
+        if not do_val:
+            if epoch % max(1, val_freq // 2) == 0:
+                logger.info(
+                    f"[Stage2][{mode_str}] ep {epoch:>3d}/{total_epochs} (step {g_step}/{total_steps}, "
+                    f"{time.perf_counter()-t_ep:.1f}s) | clip_loss={avg_loss:.5f} | lr={lr:.2e}"
+                )
+            continue
+
+        # Validate on synthetic val_fast200 + real_hazy/val
+        syn_psnr, syn_ssim = evaluate_paired(lora_model, syn_val_loader, device)
+        vis_every = max(5, val_freq * 3)
+        save_vis = args.save_val_samples and (epoch == 1 or epoch == search_epochs or epoch % vis_every == 0 or epoch == total_epochs)
+        real_stats = evaluate_real_hazy(
+            lora_model,
+            real_val_loader,
+            device,
+            clip_model=clip_model,
+            text_features=text_features,
+            sample_dir=(sample_dir / f"epoch_{epoch:03d}") if save_vis else None,
+            max_samples_save=6,
+        )
+
         # Select best checkpoint faithfully by synthetic val PSNR (matching official BiLaLoRA_Train.py)
         is_best = False
         if (switched or total_epochs == search_epochs) and syn_psnr > best_score:
@@ -1536,14 +1558,24 @@ def run_stage2_lora(
         elif not best_lora_path.exists():
             atomic_torch_save(ckpt_payload, best_lora_path)
 
-        mode_str = "finetune" if switched else "bilevel"
+        # Also track lowest real-val directional CLIP loss during fine-tuning
+        is_best_clip = False
+        r_clip_val = real_stats.get("clip_dir_loss")
+        if r_clip_val is not None and (switched or total_epochs == search_epochs) and float(r_clip_val) < best_clip_loss:
+            best_clip_loss = float(r_clip_val)
+            is_best_clip = True
+            atomic_torch_save(ckpt_payload, best_clip_lora_path)
+        elif not best_clip_lora_path.exists():
+            atomic_torch_save(ckpt_payload, best_clip_lora_path)
+
         logger.info(
-            f"[Stage2][{mode_str}] ep {epoch:>2d}/{total_epochs} ({time.perf_counter()-t_ep:.1f}s) | "
+            f"[Stage2][{mode_str}] ep {epoch:>3d}/{total_epochs} (step {g_step}/{total_steps}, "
+            f"{time.perf_counter()-t_ep:.1f}s) | "
             f"clip_loss={avg_loss:.5f} | syn_val={syn_psnr:.4f}dB/{syn_ssim:.4f} | "
             f"real_clip={real_stats.get('clip_dir_loss', 0):.4f} | "
             f"real_dL1={real_stats.get('mean_dl1', 0):.4f} | "
             f"real_Δsky(B-R)={real_stats.get('delta_sky_br', 0):+.4f} "
-            f"{'*BEST*' if is_best else ''}"
+            f"{'*BEST*' if is_best else ''}{'*BEST_CLIP*' if is_best_clip else ''}"
         )
         append_csv(
             val_csv,
@@ -1598,7 +1630,7 @@ def run_stage2_lora(
             for gname, gval in gates.items():
                 s2_payload[f"stage2_gates/{gname}"] = float(gval["gate"])
             sw.log(s2_payload, step=s2_step)
-            ep_vis_dir = sample_dir / f"epoch_{epoch:02d}"
+            ep_vis_dir = sample_dir / f"epoch_{epoch:03d}"
             if save_vis and ep_vis_dir.is_dir():
                 sw.log_images("stage2/samples", sorted(ep_vis_dir.glob("*.png")), step=s2_step, max_items=4)
             if s2_curve.is_file():
@@ -1726,7 +1758,7 @@ def run_final_eval(
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="BiLaLoRA MaritimeHazeV2 online-synthesis A100 trainer")
-    ap.add_argument("--stage", choices=["all", "base", "reparam", "lora", "eval"], default="all")
+    ap.add_argument("--stage", choices=["all", "base", "reparam", "lora", "eval", "lora_eval"], default="all")
     ap.add_argument("--data_root", type=str, default=str(REPO_ROOT / "datasets" / "MaritimeHazeV2"))
     ap.add_argument("--priors_json", type=str, default=DEFAULT_020A_PRIORS_JSON)
     ap.add_argument("--clip_dir", type=str, default=str(THIS_DIR / "clip_model"))
@@ -1766,6 +1798,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--base_reparam_ckpt", type=str, default="")
     ap.add_argument("--lora_epochs", type=int, default=30)
     ap.add_argument("--lora_search_epochs", type=int, default=5)
+    ap.add_argument("--lora_val_freq", type=int, default=1, help="Validate every N LoRA epochs (plus first/switch/last)")
     ap.add_argument("--lora_batch_size", type=int, default=24)
     ap.add_argument("--lora_crop_size", type=int, default=256)
     ap.add_argument("--lora_r", type=int, default=8)
@@ -1855,24 +1888,30 @@ def main() -> None:
             run_reparam(stage1_best, base_reparam_path, device, logger)
 
         best_lora_path = out_dir / "stage2_lora" / "weights" / "LoRA_best.pth"
+        best_clip_lora_path = out_dir / "stage2_lora" / "weights" / "LoRA_best_clip.pth"
         final_lora_path = out_dir / "stage2_lora" / "weights" / "LoRA_final.pth"
 
-        if args.stage in ("all", "lora"):
+        if args.stage in ("all", "lora", "lora_eval"):
             if not base_reparam_path.exists():
                 raise FileNotFoundError(f"Missing reparameterized Base.pth: {base_reparam_path}")
             best_lora_path, final_lora_path = run_stage2_lora(args, base_reparam_path, out_dir, device, logger, sw=sw)
             if best_lora_path.exists():
                 shutil.copy2(best_lora_path, final_weights_dir / "LoRA_best.pth")
+            if best_clip_lora_path.exists():
+                shutil.copy2(best_clip_lora_path, final_weights_dir / "LoRA_best_clip.pth")
             if final_lora_path.exists():
                 shutil.copy2(final_lora_path, final_weights_dir / "LoRA_final.pth")
 
-        if args.stage in ("all", "eval"):
+        if args.stage in ("all", "eval", "lora_eval"):
             if not base_reparam_path.exists():
                 raise FileNotFoundError(f"Missing Base.pth for evaluation: {base_reparam_path}")
+            eval_loras = {"lora_best": best_lora_path, "lora_final": final_lora_path}
+            if best_clip_lora_path.exists():
+                eval_loras["lora_best_clip"] = best_clip_lora_path
             run_final_eval(
                 args,
                 base_reparam_path,
-                {"lora_best": best_lora_path, "lora_final": final_lora_path},
+                eval_loras,
                 out_dir,
                 device,
                 logger,
