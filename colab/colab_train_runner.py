@@ -30,11 +30,13 @@ Lifecycle:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
 import sys
 import threading
+import urllib.request
 from pathlib import Path
 
 
@@ -104,6 +106,57 @@ def resolve_auto_vram_batch(model: str, vram_mib: int) -> tuple[int, int, bool]:
     if vram_mib >= 20000:
         return 4, 4, False
     return 2, 8, False
+
+
+def load_and_unlink_bark_cfg(notify_json_path: str) -> dict | None:
+    """Load Bark push settings from env (`BARK_URL`) or temp JSON file, then delete temp file."""
+    cfg: dict | None = None
+    p = Path(notify_json_path) if notify_json_path else None
+    if p is not None and p.is_file() and p.stat().st_size > 0:
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            b = data.get("bark") if isinstance(data, dict) else None
+            if isinstance(b, dict) and b.get("enabled", True) and str(b.get("url", "")).strip():
+                cfg = dict(b)
+        except Exception:
+            cfg = None
+        finally:
+            p.unlink(missing_ok=True)
+    env_url = os.environ.get("BARK_URL", "").strip()
+    if cfg is None and env_url:
+        cfg = {"enabled": True, "url": env_url, "group": "DehazeBench", "default_sound": "bell", "is_archive": 1}
+    if cfg is not None:
+        print("[runner] Loaded Bark phone notification config into memory (temp file removed).", flush=True)
+    return cfg
+
+
+def send_bark_remote(cfg: dict | None, title: str, body: str, url: str = "", level: str = "timeSensitive", sound: str = "") -> None:
+    if not cfg or not str(cfg.get("url", "")).strip():
+        return
+    endpoint = str(cfg["url"]).strip().rstrip("/") + "/"
+    payload = {
+        "title": title,
+        "body": body,
+        "group": str(cfg.get("group", "DehazeBench")),
+        "level": level,
+        "isArchive": int(cfg.get("is_archive", 1)),
+    }
+    snd = sound or str(cfg.get("default_sound", "")).strip()
+    if snd:
+        payload["sound"] = snd
+    if url:
+        payload["url"] = url
+    try:
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            print(f"[runner] Bark push sent (HTTP {resp.status}).", flush=True)
+    except Exception as e:
+        print(f"[runner] Bark push warning ({type(e).__name__}).", flush=True)
 
 
 def install_swanlab_netrc(src_path: str) -> bool:
@@ -193,6 +246,8 @@ def main() -> None:
     ap.add_argument("--swanlab-description", default="")
     ap.add_argument("--swanlab-resume-id", default="")
     ap.add_argument("--swanlab-netrc", default="/tmp/swanlab_netrc")
+    ap.add_argument("--notify-json", default="/tmp/notify_b.json",
+                    help="Optional temp JSON with Bark URL (loaded into memory and immediately removed)")
 
     args, passthrough_args = ap.parse_known_args()
     if passthrough_args and passthrough_args[0] == "--":
@@ -207,6 +262,7 @@ def main() -> None:
 
     if args.swanlab_netrc:
         install_swanlab_netrc(args.swanlab_netrc)
+    bark_cfg = load_and_unlink_bark_cfg(args.notify_json)
 
     env = os.environ.copy()
     env["RCLONE_CONF"] = args.rclone_conf
@@ -456,6 +512,42 @@ def main() -> None:
                     ["bash", sync_sh, "cleanup-remote-resume", args.run_name],
                     env=env,
                     check=False,
+                )
+
+        if bark_cfg is not None:
+            rid_file = out_dir / "swanlab_run_id.txt"
+            rid = rid_file.read_text(encoding="utf-8").strip() if rid_file.is_file() else ""
+            sw_url = f"https://swanlab.cn/@xieyh/{args.swanlab_project}/runs/{rid}" if rid else f"https://swanlab.cn/@xieyh/{args.swanlab_project}"
+            if train_rc == 0 and (out_dir / "DONE.json").is_file():
+                metric_note = ""
+                sf = out_dir / "final_eval" / "final_summary.json"
+                if sf.is_file():
+                    try:
+                        sd = json.loads(sf.read_text(encoding="utf-8"))
+                        arms = sd.get("arms", {})
+                        first_arm = next(iter(arms.keys()), "")
+                        if first_arm:
+                            sv = arms[first_arm].get("syn_val", {}).get("psnr")
+                            st_v = arms[first_arm].get("syn_test", {}).get("psnr")
+                            metric_note = f"\n{first_arm}: val={sv} dB, test={st_v} dB"
+                    except Exception:
+                        pass
+                send_bark_remote(
+                    bark_cfg,
+                    f"Colab 训练完成 ({gpu_tag})",
+                    f"{args.run_name} 已同步 Drive B 并清理中间续训权重。{metric_note}",
+                    url=sw_url,
+                    level="timeSensitive",
+                    sound="fanfare",
+                )
+            else:
+                send_bark_remote(
+                    bark_cfg,
+                    f"Colab 训练中断 ({gpu_tag})",
+                    f"{args.run_name} 退出码 rc={train_rc}，已完成最终 Drive B 同步。",
+                    url=sw_url,
+                    level="timeSensitive",
+                    sound="alarm",
                 )
 
     print(f"\n[runner] Finished with exit code {train_rc}.", flush=True)

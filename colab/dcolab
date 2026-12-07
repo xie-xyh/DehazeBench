@@ -33,6 +33,7 @@ Commands:
   pause [reason]                        Pause GPU probing (idle-session reaping stays active!)
   resume                                Resume GPU probing & clear crash-loop counters
   stop [session] [--no-pause]           Stop Colab GPU session(s) immediately (+ auto-pause queue)
+  notify-test [title] [body]            Send a test push to macOS banner + Bark phone app
   secrets                               Copy base64 rclone.conf to macOS clipboard (for Colab Secrets)
 USAGE
 }
@@ -165,7 +166,7 @@ PYEOF
     esac
     ;;
 
-  enqueue|queue|status|pause|resume|stop)
+  enqueue|queue|status|pause|resume|stop|notify-test)
     python3 -u "${DAEMON}" "${CMD}" "$@"
     ;;
 
@@ -180,6 +181,7 @@ PYEOF
     echo "           Name : RCLONE_CONF_B64"
     echo "           Value: Cmd+V (and toggle Notebook access ON)"
     echo "         Also add your SwanLab key as secret: SWANLAB_API_KEY"
+    echo "         Optional phone push secret: BARK_URL (e.g. https://api.day.app/<your_key>)"
     ;;
 
   help|-h|--help)

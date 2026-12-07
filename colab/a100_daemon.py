@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -48,7 +49,9 @@ PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / f"{PLIST_LABEL}.plist"
 
 RCLONE_CONF = Path(os.environ.get("RCLONE_LOCAL_CONF", str(Path.home() / ".config" / "rclone" / "rclone.conf")))
 SWANLAB_NETRC = Path(os.environ.get("SWANLAB_NETRC_LOCAL", str(Path.home() / ".swanlab" / ".netrc")))
+NOTIFY_FILE = Path(os.environ.get("DEHAZE_NOTIFY_CONF", str(STATE_DIR / "notify.json")))
 RCLONE_REMOTE = os.environ.get("RCLONE_REMOTE", "gdrive_b:DehazeBench")
+SWANLAB_PROJECT_URL = os.environ.get("SWANLAB_PROJECT_URL", "https://swanlab.cn/@xieyh/dehaze")
 
 REAP_GRACE_SEC = 180        # Ignore IDLE within first 3 min right after launch
 SHORT_RUN_FAIL_SEC = 300    # Sessions dying <5 min count toward crash-loop breaker
@@ -82,22 +85,85 @@ def get_rclone_bin() -> Optional[str]:
     return find_bin("rclone", [os.environ.get("RCLONE_BIN", ""), "/opt/homebrew/bin/rclone", "/usr/local/bin/rclone", "~/.local/bin/rclone"])
 
 
-def notify_macos(title: str, message: str) -> None:
-    osa = find_bin("osascript", ["/usr/bin/osascript"])
-    if not osa:
-        return
-    safe_t = title.replace("\\", "\\\\").replace('"', '\\"')
-    safe_m = message.replace("\\", "\\\\").replace('"', '\\"')
+def load_bark_cfg() -> Optional[Dict[str, Any]]:
+    if not NOTIFY_FILE.is_file():
+        return None
     try:
-        subprocess.run(
-            [osa, "-e", f'display notification "{safe_m}" with title "{safe_t}"'],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-            check=False,
-        )
+        data = json.loads(NOTIFY_FILE.read_text(encoding="utf-8"))
+        b = data.get("bark") if isinstance(data, dict) else None
+        if isinstance(b, dict) and b.get("enabled", True) and str(b.get("url", "")).strip():
+            return b
     except Exception:
         pass
+    return None
+
+
+def send_bark(
+    title: str,
+    message: str,
+    url: str = "",
+    level: str = "active",
+    sound: str = "",
+    group: str = "",
+) -> Tuple[bool, str]:
+    """Push notification via Bark JSON POST API (never logs secret endpoint URL)."""
+    b = load_bark_cfg()
+    if not b:
+        return False, "not configured"
+    endpoint = str(b["url"]).strip().rstrip("/") + "/"
+    payload: Dict[str, Any] = {
+        "title": title,
+        "body": message,
+        "group": group or str(b.get("group", "DehazeBench")),
+        "level": level,
+        "isArchive": int(b.get("is_archive", 1)),
+    }
+    snd = sound or str(b.get("default_sound", "")).strip()
+    if snd:
+        payload["sound"] = snd
+    icon = str(b.get("icon", "")).strip()
+    if icon:
+        payload["icon"] = icon
+    if url:
+        payload["url"] = url
+    try:
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return (200 <= resp.status < 300), f"HTTP {resp.status}"
+    except Exception as e:
+        return False, type(e).__name__
+
+
+def notify_macos(
+    title: str,
+    message: str,
+    url: str = "",
+    level: str = "active",
+    sound: str = "",
+) -> None:
+    """Send both local macOS desktop banner and configured phone push (Bark)."""
+    osa = find_bin("osascript", ["/usr/bin/osascript"])
+    if osa:
+        safe_t = title.replace("\\", "\\\\").replace('"', '\\"')
+        safe_m = message.replace("\\", "\\\\").replace('"', '\\"')
+        try:
+            subprocess.run(
+                [osa, "-e", f'display notification "{safe_m}" with title "{safe_t}"'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except Exception:
+            pass
+    ok, info = send_bark(title, message, url=url, level=level, sound=sound)
+    if not ok and info != "not configured":
+        log_line(f"[notify] Bark push warning ({info}); desktop notification unaffected.")
 
 
 def log_line(msg: str) -> None:
@@ -312,6 +378,11 @@ def launch_job_on_session(
         if rc_sw != 0:
             log_line(f"WARNING: Failed uploading SwanLab .netrc (will fallback to offline if needed): {out_sw}")
 
+    if NOTIFY_FILE.is_file() and NOTIFY_FILE.stat().st_size > 0:
+        rc_nf, _ = run_cmd([colab_bin, "upload", "-s", session, str(NOTIFY_FILE), "/tmp/notify_b.json"], timeout=60)
+        if rc_nf != 0:
+            log_line("WARNING: Failed uploading notify.json for Colab-side completion push (Mac-side push still active).")
+
     staged_runner = STATE_DIR / "bin" / "colab_train_runner.py"
     runner_local = staged_runner if staged_runner.is_file() else (repo_dir / "colab" / "colab_train_runner.py")
     if runner_local.is_file():
@@ -367,6 +438,8 @@ os.environ["PYTHONUNBUFFERED"] = "1"
 os.chmod("/tmp/rclone_b.conf", 0o600)
 if Path("/tmp/swanlab_netrc").is_file():
     os.chmod("/tmp/swanlab_netrc", 0o600)
+if Path("/tmp/notify_b.json").is_file():
+    os.chmod("/tmp/notify_b.json", 0o600)
 
 runner = Path("/content/colab_train_runner.py")
 if not runner.is_file():
@@ -392,6 +465,7 @@ try:
         rc = p.wait()
 finally:
     Path("/tmp/swanlab_netrc").unlink(missing_ok=True)
+    Path("/tmp/notify_b.json").unlink(missing_ok=True)
     if rc == 0:
         Path("/tmp/rclone_b.conf").unlink(missing_ok=True)
         try:
@@ -471,7 +545,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
         msg = f"colab sessions failed: {raw_sess[:180]}"
         log_line(f"[tick] ERROR: {msg}")
         if any(code in raw_sess for code in ("401", "403", "Unauthorized", "Forbidden", "token")):
-            notify_macos("Colab Auth Expired", "Re-authenticate `colab` CLI on Mac.")
+            notify_macos("Colab Auth Expired", "Re-authenticate `colab` CLI on Mac.", level="timeSensitive", sound="alarm")
         return 1
 
     usage = get_usage_summary(colab_bin)
@@ -499,7 +573,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                     jobs_by_id[jid]["status"] = "completed"
                     jobs_by_id[jid]["completed_at"] = now_iso()
                 st["consec_short_fails"].pop(jid, None)
-                notify_macos("Colab Training Completed", f"{rname} finished cleanly and GPU was released.")
+                notify_macos("Colab 训练完成", f"{rname} 已完成并释放 GPU。", url=SWANLAB_PROJECT_URL, level="timeSensitive", sound="fanfare")
             else:
                 log_line(f"[reap] Managed session '{sname}' gone after {age_sec/60:.1f}m (no DONE.json yet).")
                 if age_sec < SHORT_RUN_FAIL_SEC:
@@ -508,7 +582,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                     if cnt >= MAX_CONSEC_SHORT_FAILS and not dry_run:
                         PAUSE_FILE.write_text(f"Auto-paused at {now_iso()}: {rname} exited <{SHORT_RUN_FAIL_SEC}s {cnt}x.\n")
                         log_line(f"[safety] Auto-PAUSED after {cnt} consecutive short failures on '{rname}'!")
-                        notify_macos("Colab Watcher Auto-Paused", f"{rname} failed {cnt}x quickly. Check logs.")
+                        notify_macos("Colab 监控已自动暂停", f"{rname} 连续 {cnt} 次快速失败，请检查日志。", level="timeSensitive", sound="alarm")
                 else:
                     st["consec_short_fails"][jid] = 0
                 if jid in jobs_by_id and jobs_by_id[jid].get("status") == "running":
@@ -529,7 +603,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                     jobs_by_id[jid]["status"] = "completed"
                     jobs_by_id[jid]["completed_at"] = now_iso()
                 st["consec_short_fails"].pop(jid, None)
-                notify_macos("Colab Training Completed", f"{rname} DONE! Stopped '{sname}'.")
+                notify_macos("Colab 训练完成", f"{rname} 已完成并停止会话 '{sname}'。", url=SWANLAB_PROJECT_URL, level="timeSensitive", sound="fanfare")
         elif kstate == "IDLE" and age_sec >= REAP_GRACE_SEC:
             log_line(f"[reap] Managed session '{sname}' is IDLE after {age_sec/60:.1f}m (no DONE.json) -> stopping to prevent idle CU burn!")
             if not dry_run:
@@ -542,12 +616,12 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                     if cnt >= MAX_CONSEC_SHORT_FAILS:
                         PAUSE_FILE.write_text(f"Auto-paused at {now_iso()}: {rname} went IDLE <{SHORT_RUN_FAIL_SEC}s {cnt}x.\n")
                         log_line(f"[safety] Auto-PAUSED after {cnt} consecutive short failures on '{rname}'!")
-                        notify_macos("Colab Watcher Auto-Paused", f"{rname} crashed {cnt}x quickly. Check {info.get('local_log')}")
+                        notify_macos("Colab 监控已自动暂停", f"{rname} 连续 {cnt} 次快速变为空闲，请检查日志。", level="timeSensitive", sound="alarm")
                 else:
                     st["consec_short_fails"][jid] = 0
                 if jid in jobs_by_id:
                     jobs_by_id[jid]["status"] = "pending" if jobs_by_id[jid].get("auto_resume", True) else "stopped"
-                notify_macos("Colab Idle GPU Released", f"Stopped IDLE '{sname}' ({rname}) after {age_sec/60:.0f}m.")
+                notify_macos("Colab 空闲 GPU 已释放", f"已停止空闲会话 '{sname}'（{rname}，运行 {age_sec/60:.0f}m）。", url=SWANLAB_PROJECT_URL)
 
     # 2. ACTIVE GUARD: do not open duplicate GPU if any managed session or high-tier GPU is active
     if managed:
@@ -631,7 +705,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
         short = " ".join(out.splitlines()[-2:])[:160]
         probe_results[gpu] = f"failed(rc={rc}): {short}"
         if any(code in out for code in ("401", "403", "Unauthorized", "Forbidden")):
-            notify_macos("Colab Auth Error", f"Auth failed probing {gpu}. Check `colab whoami`.")
+            notify_macos("Colab 认证失败", f"探测 {gpu} 时认证失败，请检查 `colab whoami`。", level="timeSensitive", sound="alarm")
             break
 
     st["last_probe"] = {
@@ -664,14 +738,17 @@ def _run_tick_locked(dry_run: bool = False) -> int:
             f"log={launch_info['local_log']}, url={launch_info['colab_url']})"
         )
         notify_macos(
-            f"Colab {allocated_gpu} Training Started",
-            f"{next_job['run_name']} launched (kernel {launch_info['initial_kernel_state']}). Safe to close Mac lid.",
+            f"已抢到 Colab {allocated_gpu} 并开训",
+            f"任务：{next_job['run_name']}\n内核：{launch_info['initial_kernel_state']}（可放心合盖 Mac，点击看 SwanLab）",
+            url=SWANLAB_PROJECT_URL,
+            level="timeSensitive",
+            sound="bell",
         )
         return 0
     except Exception as e:
         log_line(f"[launch] ERROR launching '{next_job['run_name']}' on {allocated_gpu}: {e} -> stopping session to prevent idle burn!")
         run_cmd([colab_bin, "stop", "-s", session_name], timeout=45)
-        notify_macos("Colab Launch Failed (Stopped)", f"Released {allocated_gpu} '{session_name}': {str(e)[:80]}")
+        notify_macos("Colab 启动失败（已停机）", f"已释放 {allocated_gpu} '{session_name}': {str(e)[:80]}", level="timeSensitive", sound="alarm")
         atomic_write_json(QUEUE_FILE, q)
         atomic_write_json(STATE_FILE, st)
         return 1
@@ -694,7 +771,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     print("=== DehazeBench Local Colab Pipeline Status ===")
     print(f"Daemon     : {daemon_state} ({PLIST_LABEL})")
     print(f"Paused     : {'YES - ' + pause_msg if paused else 'NO (active)'}")
-    print(f"Auth files : rclone={'OK' if RCLONE_CONF.is_file() else 'MISSING'} | swanlab={'OK' if SWANLAB_NETRC.is_file() else 'MISSING'}")
+    bark_ok = load_bark_cfg() is not None
+    print(
+        f"Auth files : rclone={'OK' if RCLONE_CONF.is_file() else 'MISSING'} | "
+        f"swanlab={'OK' if SWANLAB_NETRC.is_file() else 'MISSING'} | "
+        f"notify={'OK(bark)' if bark_ok else 'macos-only'}"
+    )
     print(f"Usage      : {get_usage_summary(colab_bin)}")
 
     ok, live, raw_s = get_live_sessions(colab_bin)
@@ -912,6 +994,19 @@ def cmd_stop(args: argparse.Namespace) -> int:
     return rc
 
 
+def cmd_notify_test(args: argparse.Namespace) -> int:
+    title = args.title or "DehazeBench 通知测试"
+    body = args.body or f"测试时间 {datetime.datetime.now().strftime('%H:%M:%S')}：Mac 桌面 + Bark 手机推送均已连通。"
+    ok, info = send_bark(title, body, url=SWANLAB_PROJECT_URL, level="timeSensitive", sound="bell")
+    osa = find_bin("osascript", ["/usr/bin/osascript"])
+    if osa:
+        safe_t = title.replace("\\", "\\\\").replace('"', '\\"')
+        safe_m = body.replace("\\", "\\\\").replace('"', '\\"')
+        subprocess.run([osa, "-e", f'display notification "{safe_m}" with title "{safe_t}"'], check=False)
+    print(f"[notify-test] macOS banner sent | Bark: {'OK' if ok else 'FAILED'} ({info})")
+    return 0 if (ok or info == "not configured") else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="DehazeBench zero-token Colab A100+ watcher & queue")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -960,6 +1055,11 @@ def main() -> int:
     p_stop.add_argument("session", nargs="?", default="")
     p_stop.add_argument("--no-pause", action="store_true", default=False)
     p_stop.set_defaults(fn=cmd_stop)
+
+    p_nt = sub.add_parser("notify-test", help="Send a test notification to macOS + Bark")
+    p_nt.add_argument("title", nargs="?", default="")
+    p_nt.add_argument("body", nargs="?", default="")
+    p_nt.set_defaults(fn=cmd_notify_test)
 
     args = ap.parse_args()
     return int(args.fn(args))
