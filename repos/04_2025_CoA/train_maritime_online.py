@@ -464,20 +464,26 @@ def reparam_student_state_dict(sd: Dict[str, torch.Tensor]) -> OrderedDict:
         prefix, suffix = k.split(matched, 1)
         groups.setdefault(prefix, {})[matched[:-1] + "." + suffix] = v
 
+    def _pick(g: Dict[str, torch.Tensor], branch: str, kind: str) -> torch.Tensor:
+        for cand in (f"{branch}.conv.{kind}", f"{branch}.{kind}"):
+            if cand in g:
+                return g[cand]
+        raise KeyError(f"Missing {branch}.{kind} in keys {sorted(g.keys())}")
+
     for prefix, g in groups.items():
         w = (
-            _convert_cdc(g["conv1_1.weight"])
-            + _convert_hdc(g["conv1_2.weight"])
-            + _convert_vdc(g["conv1_3.weight"])
-            + _convert_adc(g["conv1_4.weight"])
-            + g["conv1_5.weight"].float()
+            _convert_cdc(_pick(g, "conv1_1", "weight"))
+            + _convert_hdc(_pick(g, "conv1_2", "weight"))
+            + _convert_vdc(_pick(g, "conv1_3", "weight"))
+            + _convert_adc(_pick(g, "conv1_4", "weight"))
+            + _pick(g, "conv1_5", "weight").float()
         )
         b = (
-            g["conv1_1.bias"].float()
-            + g["conv1_2.bias"].float()
-            + g["conv1_3.bias"].float()
-            + g["conv1_4.bias"].float()
-            + g["conv1_5.bias"].float()
+            _pick(g, "conv1_1", "bias").float()
+            + _pick(g, "conv1_2", "bias").float()
+            + _pick(g, "conv1_3", "bias").float()
+            + _pick(g, "conv1_4", "bias").float()
+            + _pick(g, "conv1_5", "bias").float()
         )
         out[prefix + "weight"] = w.contiguous()
         out[prefix + "bias"] = b.contiguous()
