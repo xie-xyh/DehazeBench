@@ -312,7 +312,8 @@ def launch_job_on_session(
         if rc_sw != 0:
             log_line(f"WARNING: Failed uploading SwanLab .netrc (will fallback to offline if needed): {out_sw}")
 
-    runner_local = repo_dir / "colab" / "colab_train_runner.py"
+    staged_runner = STATE_DIR / "bin" / "colab_train_runner.py"
+    runner_local = staged_runner if staged_runner.is_file() else (repo_dir / "colab" / "colab_train_runner.py")
     if runner_local.is_file():
         rc_r, out_r = run_cmd([colab_bin, "upload", "-s", session, str(runner_local), "/content/colab_train_runner.py"], timeout=60)
         if rc_r != 0:
@@ -786,8 +787,21 @@ def cmd_queue_list(_args: argparse.Namespace) -> int:
 def write_launchd_plist(interval_sec: int) -> None:
     PLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
+    bin_dir = STATE_DIR / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    # Stage copies outside ~/Desktop so macOS launchd is never blocked by Desktop TCC restrictions
+    src_daemon = Path(__file__).resolve()
+    dst_daemon = bin_dir / "a100_daemon.py"
+    if src_daemon != dst_daemon.resolve():
+        shutil.copy2(src_daemon, dst_daemon)
+        os.chmod(dst_daemon, 0o755)
+    src_runner = src_daemon.parent / "colab_train_runner.py"
+    dst_runner = bin_dir / "colab_train_runner.py"
+    if src_runner.is_file() and src_runner != dst_runner.resolve():
+        shutil.copy2(src_runner, dst_runner)
+        os.chmod(dst_runner, 0o755)
     py = sys.executable
-    script = str(Path(__file__).resolve())
+    script = str(dst_daemon)
     plist = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
