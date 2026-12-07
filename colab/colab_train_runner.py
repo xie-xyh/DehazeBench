@@ -37,10 +37,17 @@ import subprocess
 import sys
 import threading
 import urllib.request
+from collections import deque
 from pathlib import Path
 
 
-def run_stream(cmd: list[str] | str, cwd: str | None = None, env: dict | None = None, shell: bool = False) -> int:
+def run_stream(
+    cmd: list[str] | str,
+    cwd: str | None = None,
+    env: dict | None = None,
+    shell: bool = False,
+    tail_lines: deque[str] | None = None,
+) -> int:
     print(f"\n>>> RUN: {cmd}", flush=True)
     p = subprocess.Popen(
         cmd,
@@ -55,6 +62,8 @@ def run_stream(cmd: list[str] | str, cwd: str | None = None, env: dict | None = 
     assert p.stdout is not None
     for line in p.stdout:
         print(line, end="", flush=True)
+        if tail_lines is not None:
+            tail_lines.append(line)
     return p.wait()
 
 
@@ -91,13 +100,15 @@ def resolve_auto_vram_batch(model: str, vram_mib: int) -> tuple[int, int, bool]:
             return 8, 2, False
         return 4, 4, False
     if model == "02_2026_StarIR":
+        # Empirical VRAM for StarIR(small, 3.55M) @ crop=512 bf16 no-ckpt: ~10.2 GiB / sample
+        # (A100-40GB OOM'd at bs=4 with 38.57/39.49 GiB in self.refinement).
         if vram_mib >= 70000:
-            return 8, 2, False
+            return 4, 4, False   # ~42 GiB / 80 GiB (A100-80GB / H100-80GB)
         if vram_mib >= 35000:
-            return 4, 4, False
+            return 2, 8, False   # ~21 GiB / 39.5 GiB (A100-40GB, fast no-ckpt)
         if vram_mib >= 20000:
-            return 2, 8, True
-        return 1, 16, False
+            return 1, 16, False  # ~11-14 GiB / 24 GiB (L4 / 3090, ~25% faster than ckpt)
+        return 1, 16, False      # ~13.8 GiB / 14.6 GiB (T4)
     # Sensible default for generic 03-10 models
     if vram_mib >= 70000:
         return 16, 1, False
@@ -194,6 +205,9 @@ def main() -> None:
     ap.add_argument("--skip-dataset", action="store_true", default=False)
     ap.add_argument("--auto-vram-batch", action="store_true", default=False,
                     help="Auto-select (batch_size, grad_accum) from live VRAM when --batch-size is 0")
+    ap.add_argument("--oom-auto-retry", action="store_true", default=True,
+                    help="On CUDA OOM, halve --batch_size & double --grad_accum (or enable --grad_checkpoint) on the same VM")
+    ap.add_argument("--no-oom-auto-retry", action="store_false", dest="oom_auto_retry")
 
     # Shared training flags
     ap.add_argument("--stage", default="all")
@@ -485,9 +499,65 @@ def main() -> None:
     th = threading.Thread(target=_bg_sync, daemon=True)
     th.start()
 
+    def _has_trained_steps() -> bool:
+        for rel in ("train/loss.csv", "stage1_base/loss_stage1.csv"):
+            lp = out_dir / rel
+            if lp.is_file() and lp.stat().st_size > 0:
+                lines = [ln for ln in lp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                if len(lines) > 1:
+                    return True
+        return False
+
+    def _adjust_cmd_on_oom(cmd_list: list[str]) -> list[str] | None:
+        new_cmd = list(cmd_list)
+        try:
+            bi = new_cmd.index("--batch_size")
+            gi = new_cmd.index("--grad_accum")
+            cur_bs = int(new_cmd[bi + 1])
+            cur_ga = int(new_cmd[gi + 1])
+        except (ValueError, IndexError):
+            return None
+        if cur_bs >= 2 and cur_bs % 2 == 0:
+            nxt_bs = cur_bs // 2
+            nxt_ga = cur_ga * 2
+            new_cmd[bi + 1] = str(nxt_bs)
+            new_cmd[gi + 1] = str(nxt_ga)
+            print(
+                f"\n[runner][OOM-RETRY] Detected CUDA OOM at bs={cur_bs}x{cur_ga}; "
+                f"retrying on the SAME GPU with bs={nxt_bs}x{nxt_ga} (eff_bs={nxt_bs*nxt_ga})...",
+                flush=True,
+            )
+            return new_cmd
+        if args.model == "02_2026_StarIR" and "--grad_checkpoint" not in new_cmd:
+            new_cmd.append("--grad_checkpoint")
+            print(
+                f"\n[runner][OOM-RETRY] Detected CUDA OOM at bs={cur_bs}x{cur_ga}; "
+                f"enabling --grad_checkpoint and retrying on the SAME GPU...",
+                flush=True,
+            )
+            return new_cmd
+        return None
+
     train_rc = 1
     try:
-        train_rc = run_stream(t_cmd, cwd=train_cwd, env=env)
+        max_attempts = 4 if args.oom_auto_retry else 1
+        cur_cmd = list(t_cmd)
+        for attempt_idx in range(1, max_attempts + 1):
+            tail_buf: deque[str] = deque(maxlen=60)
+            train_rc = run_stream(cur_cmd, cwd=train_cwd, env=env, tail_lines=tail_buf)
+            if train_rc == 0:
+                break
+            tail_txt = "".join(tail_buf)
+            is_oom = ("OutOfMemoryError" in tail_txt) or ("CUDA out of memory" in tail_txt)
+            if not (args.oom_auto_retry and is_oom and attempt_idx < max_attempts):
+                break
+            nxt_cmd = _adjust_cmd_on_oom(cur_cmd)
+            if nxt_cmd is None:
+                break
+            # If OOM happened before step 1, drop empty crashed swanlab_run_id.txt so retry starts a fresh run
+            if not _has_trained_steps():
+                (out_dir / "swanlab_run_id.txt").unlink(missing_ok=True)
+            cur_cmd = nxt_cmd
     finally:
         stop_evt.set()
         bg_p = active_bg_proc.get("p")
