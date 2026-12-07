@@ -333,7 +333,16 @@ taskset -c 0-7,12-31 python scripts/zeroshot_eval/run_benchmark.py \
 - **中间续训产物自动清理**：训练期间滚动保存 `resume/{stage1,stage2}_resume_latest.pth` 支持断连自动续训（续训自动裁剪 CSV 中 `> start_step` 的冗余尾部行保持单调）；加 `--cleanup_resume_on_finish` 后，全流程正常结束（生成 `DONE.json`）会自动删除 `resume/` 与冗余多分支中间权重，仅保留最终 `Base.pth`、`LoRA_best.pth`、`LoRA_final.pth` 以及日志、loss CSV、验证数据、曲线与样图。
 - **SwanLab 实验追踪（可选）**：加 `--swanlab`（默认 `--swanlab_project dehaze`、`--swanlab_mode online`，与 `BasicSR` `020a` 同项目便于叠加对比；本地 protobuf 存于 `<out_dir>/swanlog/`，并记录 `swanlab_run_id.txt` 支持 `resume="must"` 续传），跨机首次接续时自动按步回填历史 `loss_stage1.csv` / `val_stage1.csv` 形成完整 `step 1 → 60k` 曲线，并同步记录 Stage 1/2 标量、验证对比样图、曲线图、LoRA 门控权重与 `final_eval` 全量指标。
 
-### 9.3 Colab 账户 A ↔ Drive 账户 B 自动化流水线（`colab/`）
+### 9.3 `02_2026_StarIR` 在线合雾训练脚本（不改动原脚本）
+
+新增脚本：`repos/02_2026_StarIR/train_maritime_online.py`（支持 `--stage all|train|eval`、`--resume auto`、`--benchmark_steps N`）。
+
+- **架构预设**：`--arch_preset small`（默认，官方 `OTS`/`ITS`/`Dense-Haze`/`NH-HAZE`/`SateHaze1k` 配置 `dim=32, num_blocks=[2,3,6], num_refinement_blocks=4, ffn_expansion_factor=3, bias=False`，**3.55M**，与 `BiLaLoRA` 3.76M / `020a` 4.65M 规模齐平）与 `base`（官方 `RESIDE-6K`/`Haze4k` `dim=48, [3,3,7]`，**8.82M**）；支持无侵入式 `--grad_checkpoint`（保持 `state_dict` 键 100% 严格兼容）。
+- **在线合雾与启动审计**：复用 `scripts/maritime_synth.OnlineMaritimeHazePairDataset`（`M6_maritime_wide_online` + `DEFAULT_020A_SYNTH_KWARGS` + 1,045 条先验，`input_norm="none"` 原始 RGB `[0,1]`，每 worker 独立 OS 熵种子）；启动时自动校验同图两次无种子在线合成差异（`repeat_idx0_diff > 0`），导出 `train/synth_sanity.json` 与 8 张 `LQ_online | GT` 样图（并同步 SwanLab）。
+- **忠实原论文损失与优化**：在 FP32 中计算 `1.0·L1 + 0.1·FFTLoss`（`torch.fft.fft2` 非归一化实虚部 L1），`AdamW(lr=1e-3 -> 1e-7, betas=(0.9,0.9), wd=1e-3, warmup=500, cosine)`，官方 `grad_clip=0.01`，`EMA=0.999`，含 NaN/Inf 跳过与连续 10 步熔断保护；默认 `crop_size=512`（严格 32 倍数）、有效 `batch_size=16`（`batch_size × grad_accum` 按 GPU 显存调优）。
+- **验证、权重与日志**：全图 `pad_mult=32` 反射填充 + 羽化分块（`max_pixels_full=2_200_000, tile=1024, overlap=64`，对齐 `zeroshot_eval/common.py`）评测 `val_fast200`（raw/ema）；权重格式 `{"params": sd, "network_g": cfg, "meta": ...}` 严格兼容官方与 `infer_worker.py`，每次刷新最优即同步写入 `final_weights/StarIR_best.pth`；完整记录 `train.log`、`run_config.json`、`train/{loss,val}.csv`（续训自动单调裁剪）、TensorBoard、`train/curves.png`、`val_samples/`、`final_eval/` 与可选 `--swanlab`（online 失败自动降级 offline 防崩溃，支持 `swanlab_run_id.txt` 续传与 CSV 回填）。
+
+### 9.4 Colab 账户 A ↔ Drive 账户 B 自动化流水线（`colab/`）
 
 - `colab/setup_env.sh`：自动检测 GPU 架构（T4/L4/A100/H100 默认 `modern_cu124` `torch==2.5.1+cu124`，通过临时 constraints 锁定 `torch`/`torchvision`/`numpy==1.26.4` 防止下游 `pyiqa==0.1.16` 重复下载覆盖；Blackwell `G4` 自动切 `cu128+`；可选 `TORCH_PROFILE=legacy_cu118` 对齐 `d533`），已补齐上游 `loralib` 隐藏依赖 `ipython` 及 `pandas`，在本地 SSD 创建 Python 3.10 `uv` 虚拟环境（~1.5 min）；
 - `colab/sync_drive_b.sh`：通过账户 B 的 `rclone.conf`（配额 100% 计入账户 B）执行：
@@ -343,9 +352,9 @@ taskset -c 0-7,12-31 python scripts/zeroshot_eval/run_benchmark.py \
   - `push-output`（结束兜底全量同步：将 `val_samples/`、`samples/` 打包为单文件 `.tar` 后推送至 `gdrive_b:DehazeBench/output/<run_name>/`）；
   - `cleanup-remote-resume`（训练正常完成生成 `DONE.json` 后自动清除 Drive 端 `resume/` 与冗余多分支中间权重）；
   - `push-code`（打包单文件 `DehazeBench_code_latest.tar.gz` + `VERSION.txt` 上传至 `gdrive_b:DehazeBench/code/`，约 5s；另保留 `push-code-loose`）；
-- `colab/colab_train_runner.py`：Colab 远端总控器，内置后台定时 `push-output-fast` 线程；退出 `finally` 时先终止在途后台同步避免与清理竞争，再执行完整 `push-output` 及 `cleanup-remote-resume`；
-- `colab/run_local_a100.sh`：Mac 端一键 CLI 启动器，通过 `trap EXIT` 保证无论训练成功、报错或中断，都会自动执行 `colab stop` 释放 GPU，杜绝计算单元浪费；
-- `colab/BiLaLoRA_Colab_A100.ipynb`：Web UI 一键 Notebook（当 `google-colab-cli` 在 A100/L4/G4/H100 分配遭遇已知 ~30.5s `POST /tun/m/assign` HTTP 503 网关超时时，可直接在浏览器 Colab 打开运行，含 `AUTO_STOP_RUNTIME=True` 结束后自动 `runtime.unassign()` 停机）。
+- `colab/colab_train_runner.py`：Colab 远端多模型总控器（`--model 01_2026_BiLaLoRA | 02_2026_StarIR`，支持 `--swanlab` 透传与 `/tmp/swanlab_netrc` 自动安装），内置后台定时 `push-output-fast` 线程；退出 `finally` 时先终止在途后台同步避免与清理竞争，再执行完整 `push-output`（含 `train/{val_samples,synth_sanity}.tar`）及 `cleanup-remote-resume`；
+- `colab/run_local_a100.sh`：Mac 端一键 CLI 启动器，支持 `COLAB_GPU=auto` 按 `COLAB_GPU_LIST`（默认 `A100 L4 T4`）自动降级分配、安全上传 `rclone.conf` 与可选 `~/.swanlab/.netrc`，并通过 `trap EXIT` 与 `runtime.unassign()` 双重保证释放 GPU；
+- `colab/BiLaLoRA_Colab_A100.ipynb` / `colab/StarIR_Colab_A100.ipynb`：Web UI 一键 Notebook（当 `google-colab-cli` 遭遇 ~30.5s `POST /tun/m/assign` HTTP 503 网关超时时，可直接在浏览器 Colab 打开运行，含 `AUTO_STOP_RUNTIME=True` 结束后自动 `runtime.unassign()` 停机）。
 
 - **端到端验证记录（2026-12-07）**：已在 Colab `Tesla T4`（`torch=2.5.1+cu124, numpy=1.26.4, cv2=4.11.0`）完整跑通 4 阶段冒烟测试（`exit 0`）：`push-code`（5s）、`pull-dataset` SHA256 全部 `OK`（24,852 文件 / 0 断链）、Stage 1 在线合雾训练（`l1: 0.558→0.411`）、Reparam 数值等价（**`max_abs_diff=2.086e-06`**）、Stage 2 双层 LoRA 搜索 + Top-3 微调（`LoRA_{best,final}.pth` 双键 `nas_lora_config==lora_config`）、3 组权重 `final_eval`、Drive B 同步与远端 `resume/` 自动清理以及 `colab stop` 自动释放（累计仅消耗 `0.95 CU`）。
 
@@ -358,4 +367,9 @@ taskset -c 0-7,12-31 python scripts/zeroshot_eval/run_benchmark.py \
 # 正式 A100 训练（产物自动同步至 gdrive_b:DehazeBench/output/<run_name>/）
 ./colab/run_local_a100.sh 01_2026_BiLaLoRA_MHv2_M6online_A100 \
   --stage1-iters 60000 --batch-size 16 --crop-size 512
+
+# 02 StarIR 正式训练（优先 A100，不可用时自动降级 L4 -> T4，开启 SwanLab 在线追踪）
+COLAB_SESSION=dehaze-starir COLAB_GPU=auto ./colab/run_local_a100.sh \
+  02_2026_StarIR_MHv2_M6online \
+  --model 02_2026_StarIR --arch-preset small --total-iters 60000 --crop-size 512 --swanlab
 ```

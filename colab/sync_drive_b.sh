@@ -103,6 +103,7 @@ case "${CMD}" in
       --config "${RCLONE_CONF}" \
       --exclude "*.tmp" \
       --exclude "**/val_samples/**" \
+      --exclude "**/synth_sanity/**" \
       --exclude "**/samples/**" \
       --transfers 4 \
       --tpslimit 8 \
@@ -122,7 +123,7 @@ case "${CMD}" in
     fi
     echo "[sync] Pushing ${SRC_DIR} -> ${RCLONE_REMOTE}/output/${RUN_NAME} (quota: Account B) ..."
     # Pack large visual sample directories as uncompressed single .tar archives for fast Drive upload
-    for srel in "stage1_base/val_samples" "stage2_lora/val_samples" "final_eval/samples"; do
+    for srel in "stage1_base/val_samples" "stage2_lora/val_samples" "train/val_samples" "train/synth_sanity" "final_eval/samples"; do
       sdir="${SRC_DIR}/${srel}"
       if [[ -d "${sdir}" ]] && [[ -n "$(ls -A "${sdir}" 2>/dev/null)" ]]; then
         tfile="${SRC_DIR}/${srel}.tar"
@@ -134,6 +135,7 @@ case "${CMD}" in
       --config "${RCLONE_CONF}" \
       --exclude "*.tmp" \
       --exclude "**/val_samples/**" \
+      --exclude "**/synth_sanity/**" \
       --exclude "**/samples/**" \
       --transfers 4 \
       --tpslimit 8 \
@@ -149,9 +151,13 @@ case "${CMD}" in
     echo "[sync] Pruning intermediate resume checkpoints on Drive: ${RCLONE_REMOTE}/output/${RUN_NAME}/resume ..."
     rclone purge "${RCLONE_REMOTE}/output/${RUN_NAME}/resume" \
       --config "${RCLONE_CONF}" 2>/dev/null || true
-    # Also prune redundant raw multi-branch Stage-1 training weights if final Base.pth exists
+    # Also prune redundant raw multi-branch Stage-1 / intermediate training weights once final_weights exist
     for fn in base_train_best_raw.pth base_train_best_ema.pth base_train_final_ema.pth base_train_final_raw.pth; do
       rclone deletefile "${RCLONE_REMOTE}/output/${RUN_NAME}/stage1_base/weights/${fn}" \
+        --config "${RCLONE_CONF}" 2>/dev/null || true
+    done
+    for fn in starir_best_raw.pth starir_best_ema.pth; do
+      rclone deletefile "${RCLONE_REMOTE}/output/${RUN_NAME}/train/weights/${fn}" \
         --config "${RCLONE_CONF}" 2>/dev/null || true
     done
     echo "[sync] Remote intermediate checkpoint cleanup done."

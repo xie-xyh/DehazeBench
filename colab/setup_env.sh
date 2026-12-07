@@ -6,7 +6,7 @@ REPO_URL="${REPO_URL:-https://github.com/xie-xyh/DehazeBench.git}"
 LOCAL_REPO="${LOCAL_REPO:-/content/DehazeBench}"
 VENV_DIR="${VENV_DIR:-/content/.venv_dehaze}"
 TORCH_PROFILE="${TORCH_PROFILE:-auto}"  # auto | legacy_cu118 | modern_cu124 | blackwell_cu128
-INSTALL_EXTRAS="${INSTALL_EXTRAS:-bilalora}"  # bilalora | full
+INSTALL_EXTRAS="${INSTALL_EXTRAS:-bilalora}"  # bilalora | starir | full
 
 GPU_NAME="CPU"
 GPU_CAP="0.0"
@@ -96,8 +96,11 @@ else
     pyiqa==0.1.16
     lpips==0.1.4
     timm==1.0.30
-    "git+https://github.com/openai/CLIP.git"
+    swanlab
   )
+  if [[ "${INSTALL_EXTRAS}" != "starir" ]]; then
+    BASE_PKGS+=("git+https://github.com/openai/CLIP.git")
+  fi
   if [[ "${INSTALL_EXTRAS}" == "full" ]]; then
     BASE_PKGS+=(
       open_clip_torch==2.26.1
@@ -125,14 +128,21 @@ else
   touch "${VENV_DIR}/.deps_${INSTALL_EXTRAS}_${TORCH_PROFILE}_ok"
 fi
 
-"${PY}" - << 'PYEOF'
-import torch, numpy, cv2, clip, einops
+INSTALL_EXTRAS="${INSTALL_EXTRAS}" "${PY}" - << 'PYEOF'
+import os, torch, numpy, cv2, einops
+if os.environ.get("INSTALL_EXTRAS") != "starir":
+    import clip  # noqa: F401
+try:
+    import swanlab
+    sw_ver = getattr(swanlab, "__version__", "ok")
+except Exception:
+    sw_ver = "missing"
 gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "none"
 if torch.cuda.is_available():
-    _ = (torch.randn(4, 4, device="cuda") @ torch.randn(4, 4, device="cuda")).item() if False else float((torch.ones(2, 2, device="cuda") @ torch.ones(2, 2, device="cuda")).sum().cpu())
+    _ = float((torch.ones(2, 2, device="cuda") @ torch.ones(2, 2, device="cuda")).sum().cpu())
 print(
     f"[setup] OK: torch={torch.__version__} cuda={torch.version.cuda} "
-    f"numpy={numpy.__version__} cv2={cv2.__version__} "
+    f"numpy={numpy.__version__} cv2={cv2.__version__} swanlab={sw_ver} "
     f"avail={torch.cuda.is_available()} gpu={gpu}"
 )
 PYEOF

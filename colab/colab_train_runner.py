@@ -1,31 +1,34 @@
 #!/usr/bin/env python3
 """Colab remote training orchestrator for DehazeBench -> Account B Google Drive (`output/`).
 
-Designed to run inside a Colab GPU session (Account A, e.g. A100) where `/tmp/rclone_b.conf`
-contains Account B's rclone OAuth config. Can be called directly via `colab exec` or Notebook.
+Designed to run inside a Colab GPU session (Account A, e.g. A100 / L4 / T4) where
+`/tmp/rclone_b.conf` contains Account B's rclone OAuth config. Supports both
+`01_2026_BiLaLoRA` (default, backwards compatible) and `02_2026_StarIR`.
 
 Lifecycle:
   1. Clone / update `DehazeBench` from GitHub to `/content/DehazeBench`.
-  2. Mirror clean code snapshot to `gdrive_b:DehazeBench/code` (optional).
+  2. Install optional SwanLab `.netrc` (from `/tmp/swanlab_netrc`, chmod 600, never logged).
   3. Run `colab/setup_env.sh` to create Python 3.10 uv venv on local SSD.
-  4. Pull `MaritimeHazeV2_*.tar` from `gdrive_b:DehazeBench/datasets_pack`, verify SHA256,
+  4. Mirror clean code snapshot to `gdrive_b:DehazeBench/code` (optional).
+  5. Pull `MaritimeHazeV2_*.tar` from `gdrive_b:DehazeBench/datasets_pack`, verify SHA256,
      extract into `/content/DehazeBench/datasets/MaritimeHazeV2`, verify 0 broken symlinks.
-  5. Restore prior `gdrive_b:DehazeBench/output/<run_name>` if resuming.
-  6. Run `repos/01_2026_BiLaLoRA/train_maritime_online.py` while a daemon thread syncs
-     logs, loss CSVs, validation metrics/samples, and rolling resume checkpoints to
+  6. Restore prior `gdrive_b:DehazeBench/output/<run_name>` if resuming.
+  7. Run `repos/<model>/train_maritime_online.py` while a daemon thread syncs logs, loss CSVs,
+     validation metrics, TensorBoard, and rolling resume checkpoints to
      `gdrive_b:DehazeBench/output/<run_name>` every `--sync-interval` seconds.
-  7. In `finally`: always run a final `push-output`. If `DONE.json` exists (clean completion)
-     and `--cleanup-resume` is enabled, delete both local and remote `resume/` checkpoints!
+  8. In `finally`: terminate any in-flight periodic sync, run a final `push-output` (packing
+     sample PNG directories into `.tar`), and if `DONE.json` exists with `--cleanup-resume`,
+     prune remote `resume/` and redundant intermediate checkpoints.
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 
 
@@ -47,9 +50,39 @@ def run_stream(cmd: list[str] | str, cwd: str | None = None, env: dict | None = 
     return p.wait()
 
 
+def detect_gpu_tag() -> str:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip().splitlines()[0].lower()
+        for key in ("h100", "a100", "l4", "t4", "g4", "v100", "4090", "3090"):
+            if key in out:
+                return f"colab-{key}"
+        return "colab-gpu"
+    except Exception:
+        return "colab-cpu"
+
+
+def install_swanlab_netrc(src_path: str) -> bool:
+    src = Path(src_path)
+    if not src.is_file() or src.stat().st_size == 0:
+        return False
+    dst_dir = Path.home() / ".swanlab"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst = dst_dir / ".netrc"
+    shutil.copyfile(src, dst)
+    os.chmod(dst, 0o600)
+    src.unlink(missing_ok=True)
+    print(f"[runner] Installed SwanLab credentials -> {dst} (mode=600; temp file removed).", flush=True)
+    return True
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Orchestrate BiLaLoRA training on Colab A100 -> Drive B")
-    ap.add_argument("--run-name", default="01_2026_BiLaLoRA_MHv2_M6online_A100")
+    ap = argparse.ArgumentParser(description="Orchestrate DehazeBench training on Colab -> Drive B")
+    ap.add_argument("--model", default="01_2026_BiLaLoRA", choices=["01_2026_BiLaLoRA", "02_2026_StarIR"])
+    ap.add_argument("--run-name", default="")
     ap.add_argument("--repo-url", default="https://github.com/xie-xyh/DehazeBench.git")
     ap.add_argument("--local-repo", default="/content/DehazeBench")
     ap.add_argument("--rclone-conf", default="/tmp/rclone_b.conf")
@@ -60,34 +93,75 @@ def main() -> None:
     ap.add_argument("--no-push-code", action="store_false", dest="push_code")
     ap.add_argument("--cleanup-resume", action="store_true", default=True)
     ap.add_argument("--no-cleanup-resume", action="store_false", dest="cleanup_resume")
+    ap.add_argument("--skip-setup", action="store_true", default=False)
+    ap.add_argument("--skip-dataset", action="store_true", default=False)
 
-    # Training flags forwarded to train_maritime_online.py
-    ap.add_argument("--stage", default="all", choices=["all", "base", "reparam", "lora", "eval"])
+    # Shared training flags
+    ap.add_argument("--stage", default="all", choices=["all", "base", "reparam", "lora", "train", "eval"])
     ap.add_argument("--stage1-iters", type=int, default=60000)
-    ap.add_argument("--batch-size", type=int, default=16)
-    ap.add_argument("--grad-accum", type=int, default=1)
+    ap.add_argument("--total-iters", type=int, default=0, help="StarIR total iters (0 -> reuse --stage1-iters)")
+    ap.add_argument("--batch-size", type=int, default=0, help="0 = model default (16 for 01, 4 for 02)")
+    ap.add_argument("--grad-accum", type=int, default=0, help="0 = model default (1 for 01, 4 for 02)")
     ap.add_argument("--crop-size", type=int, default=512)
-    ap.add_argument("--stage1-lr", type=float, default=2e-4)
     ap.add_argument("--warmup-iters", type=int, default=500)
     ap.add_argument("--val-freq", type=int, default=2500)
     ap.add_argument("--save-freq", type=int, default=1000)
     ap.add_argument("--log-freq", type=int, default=100)
     ap.add_argument("--amp-dtype", default="bf16", choices=["bf16", "fp16", "fp32"])
     ap.add_argument("--num-workers", type=int, default=0, help="0 = auto (min(10, cpu_count-2))")
+    ap.add_argument("--val-max-samples", type=int, default=0, help="0 = full meta_info_val_fast200")
+    ap.add_argument("--eval-max-samples", type=int, default=0, help="0 = full val (584) & test (583)")
+    ap.add_argument("--no-eval-pyiqa", action="store_true", default=False)
+    ap.add_argument("--resume", default="auto")
+    ap.add_argument("--seed", type=int, default=3407)
+
+    # 01_2026_BiLaLoRA flags
+    ap.add_argument("--stage1-lr", type=float, default=2e-4)
     ap.add_argument("--lora-epochs", type=int, default=30)
     ap.add_argument("--lora-search-epochs", type=int, default=5)
     ap.add_argument("--lora-batch-size", type=int, default=24)
     ap.add_argument("--lora-crop-size", type=int, default=256)
     ap.add_argument("--lora-lr", type=float, default=2e-5)
-    ap.add_argument("--val-max-samples", type=int, default=0, help="0 = full meta_info_val_fast200")
-    ap.add_argument("--eval-max-samples", type=int, default=0, help="0 = full val (584) & test (583)")
-    ap.add_argument("--no-eval-pyiqa", action="store_true", default=False)
-    ap.add_argument("--resume", default="auto")
+
+    # 02_2026_StarIR flags
+    ap.add_argument("--arch-preset", default="small", choices=["small", "base"])
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--end-lr", type=float, default=1e-7)
+    ap.add_argument("--weight-decay", type=float, default=1e-3)
+    ap.add_argument("--w-l1", type=float, default=1.0)
+    ap.add_argument("--w-fft", type=float, default=0.1)
+    ap.add_argument("--grad-clip", type=float, default=0.01)
+    ap.add_argument("--ema-decay", type=float, default=0.999)
+    ap.add_argument("--grad-checkpoint", action="store_true", default=False)
+    ap.add_argument("--init-ckpt", default="")
+    ap.add_argument("--skip-synth-sanity", action="store_true", default=False)
+    ap.add_argument("--benchmark-steps", type=int, default=0)
+
+    # Optional SwanLab tracking flags (shared across models)
+    ap.add_argument("--swanlab", action="store_true", default=False)
+    ap.add_argument("--no-swanlab", action="store_false", dest="swanlab")
+    ap.add_argument("--swanlab-project", default="dehaze")
+    ap.add_argument("--swanlab-name", default="")
+    ap.add_argument("--swanlab-mode", default="online", choices=["online", "offline", "local", "disabled"])
+    ap.add_argument("--swanlab-tags", default="")
+    ap.add_argument("--swanlab-description", default="")
+    ap.add_argument("--swanlab-resume-id", default="")
+    ap.add_argument("--swanlab-netrc", default="/tmp/swanlab_netrc")
     args = ap.parse_args()
+
+    if not args.run_name:
+        args.run_name = (
+            "02_2026_StarIR_MHv2_M6online"
+            if args.model == "02_2026_StarIR"
+            else "01_2026_BiLaLoRA_MHv2_M6online_A100"
+        )
 
     if not os.path.isfile(args.rclone_conf):
         print(f"ERROR: Missing Account B rclone config at {args.rclone_conf}", file=sys.stderr, flush=True)
         sys.exit(2)
+
+    if args.swanlab_netrc:
+        install_swanlab_netrc(args.swanlab_netrc)
 
     env = os.environ.copy()
     env["RCLONE_CONF"] = args.rclone_conf
@@ -96,6 +170,8 @@ def main() -> None:
     env["TORCH_PROFILE"] = args.torch_profile
     env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
+    if "INSTALL_EXTRAS" not in env:
+        env["INSTALL_EXTRAS"] = "starir" if args.model == "02_2026_StarIR" else "bilalora"
 
     local_repo = Path(args.local_repo)
     if not (local_repo / ".git").is_dir():
@@ -109,54 +185,106 @@ def main() -> None:
     setup_sh = str(local_repo / "colab" / "setup_env.sh")
 
     # 1. Environment setup
-    rc = run_stream(["bash", setup_sh], env=env)
-    if rc != 0:
-        sys.exit(rc)
+    if not args.skip_setup:
+        rc = run_stream(["bash", setup_sh], env=env)
+        if rc != 0:
+            sys.exit(rc)
 
     # 2. Mirror clean code snapshot to Account B Drive
     if args.push_code:
         run_stream(["bash", sync_sh, "push-code"], env=env)
 
     # 3. Pull & extract MaritimeHazeV2
-    rc = run_stream(["bash", sync_sh, "pull-dataset"], env=env)
-    if rc != 0:
-        sys.exit(rc)
+    if not args.skip_dataset and args.benchmark_steps <= 0:
+        rc = run_stream(["bash", sync_sh, "pull-dataset"], env=env)
+        if rc != 0:
+            sys.exit(rc)
 
     # 4. Pull any existing resume state from Account B Drive
     out_dir = local_repo / "outputs" / args.run_name
     out_dir.mkdir(parents=True, exist_ok=True)
-    if args.resume != "none":
+    if args.resume != "none" and args.benchmark_steps <= 0:
         run_stream(["bash", sync_sh, "pull-resume", args.run_name, str(out_dir)], env=env)
 
-    # 5. Launch training with background periodic Drive sync
+    # 5. Build model-specific training command
     cpus = os.cpu_count() or 4
     num_workers = args.num_workers if args.num_workers > 0 else max(2, min(10, cpus - 2))
     py = "/content/.venv_dehaze/bin/python"
-    train_script = str(local_repo / "repos" / "01_2026_BiLaLoRA" / "train_maritime_online.py")
+    gpu_tag = detect_gpu_tag()
 
-    t_cmd = [
-        py, "-u", train_script,
-        "--stage", args.stage,
-        "--data_root", str(local_repo / "datasets" / "MaritimeHazeV2"),
-        "--out_dir", str(out_dir),
-        "--stage1_iters", str(args.stage1_iters),
-        "--batch_size", str(args.batch_size),
-        "--grad_accum", str(args.grad_accum),
-        "--crop_size", str(args.crop_size),
-        "--stage1_lr", str(args.stage1_lr),
-        "--warmup_iters", str(args.warmup_iters),
-        "--val_freq", str(args.val_freq),
-        "--save_freq", str(args.save_freq),
-        "--log_freq", str(args.log_freq),
-        "--amp_dtype", args.amp_dtype,
-        "--num_workers", str(num_workers),
-        "--lora_epochs", str(args.lora_epochs),
-        "--lora_search_epochs", str(args.lora_search_epochs),
-        "--lora_batch_size", str(args.lora_batch_size),
-        "--lora_crop_size", str(args.lora_crop_size),
-        "--lora_lr", str(args.lora_lr),
-        "--resume", args.resume,
-    ]
+    if args.model == "01_2026_BiLaLoRA":
+        bs = args.batch_size if args.batch_size > 0 else 16
+        ga = args.grad_accum if args.grad_accum > 0 else 1
+        train_script = str(local_repo / "repos" / "01_2026_BiLaLoRA" / "train_maritime_online.py")
+        train_cwd = str(local_repo / "repos" / "01_2026_BiLaLoRA")
+        t_cmd = [
+            py, "-u", train_script,
+            "--stage", args.stage,
+            "--data_root", str(local_repo / "datasets" / "MaritimeHazeV2"),
+            "--out_dir", str(out_dir),
+            "--seed", str(args.seed),
+            "--stage1_iters", str(args.stage1_iters),
+            "--batch_size", str(bs),
+            "--grad_accum", str(ga),
+            "--crop_size", str(args.crop_size),
+            "--stage1_lr", str(args.stage1_lr),
+            "--warmup_iters", str(args.warmup_iters),
+            "--val_freq", str(args.val_freq),
+            "--save_freq", str(args.save_freq),
+            "--log_freq", str(args.log_freq),
+            "--amp_dtype", args.amp_dtype,
+            "--num_workers", str(num_workers),
+            "--lora_epochs", str(args.lora_epochs),
+            "--lora_search_epochs", str(args.lora_search_epochs),
+            "--lora_batch_size", str(args.lora_batch_size),
+            "--lora_crop_size", str(args.lora_crop_size),
+            "--lora_lr", str(args.lora_lr),
+            "--resume", args.resume,
+        ]
+        default_tags = f"DehazeBench,BiLaLoRA,MaritimeHazeV2,M6online,{gpu_tag}"
+    else:
+        bs = args.batch_size if args.batch_size > 0 else 4
+        ga = args.grad_accum if args.grad_accum > 0 else 4
+        total_iters = args.total_iters if args.total_iters > 0 else args.stage1_iters
+        stage_arg = "train" if args.stage == "base" else args.stage
+        train_script = str(local_repo / "repos" / "02_2026_StarIR" / "train_maritime_online.py")
+        train_cwd = str(local_repo / "repos" / "02_2026_StarIR")
+        t_cmd = [
+            py, "-u", train_script,
+            "--stage", stage_arg,
+            "--arch_preset", args.arch_preset,
+            "--data_root", str(local_repo / "datasets" / "MaritimeHazeV2"),
+            "--out_dir", str(out_dir),
+            "--seed", str(args.seed),
+            "--total_iters", str(total_iters),
+            "--batch_size", str(bs),
+            "--grad_accum", str(ga),
+            "--crop_size", str(args.crop_size),
+            "--lr", str(args.lr),
+            "--end_lr", str(args.end_lr),
+            "--warmup_iters", str(args.warmup_iters),
+            "--weight_decay", str(args.weight_decay),
+            "--w_l1", str(args.w_l1),
+            "--w_fft", str(args.w_fft),
+            "--grad_clip", str(args.grad_clip),
+            "--ema_decay", str(args.ema_decay),
+            "--val_freq", str(args.val_freq),
+            "--save_freq", str(args.save_freq),
+            "--log_freq", str(args.log_freq),
+            "--amp_dtype", args.amp_dtype,
+            "--num_workers", str(num_workers),
+            "--resume", args.resume,
+        ]
+        if args.grad_checkpoint:
+            t_cmd.append("--grad_checkpoint")
+        if args.init_ckpt:
+            t_cmd.extend(["--init_ckpt", args.init_ckpt])
+        if args.skip_synth_sanity:
+            t_cmd.append("--skip_synth_sanity")
+        if args.benchmark_steps > 0:
+            t_cmd.extend(["--benchmark_steps", str(args.benchmark_steps)])
+        default_tags = f"DehazeBench,StarIR,MaritimeHazeV2,M6online,{args.arch_preset},{gpu_tag}"
+
     if args.val_max_samples > 0:
         t_cmd.extend(["--val_max_samples", str(args.val_max_samples)])
     if args.eval_max_samples > 0:
@@ -165,6 +293,24 @@ def main() -> None:
         t_cmd.append("--no_eval_pyiqa")
     if args.cleanup_resume:
         t_cmd.append("--cleanup_resume_on_finish")
+
+    if args.swanlab and args.benchmark_steps <= 0:
+        t_cmd.extend([
+            "--swanlab",
+            "--swanlab_project", args.swanlab_project,
+            "--swanlab_mode", args.swanlab_mode,
+            "--swanlab_tags", args.swanlab_tags if args.swanlab_tags else default_tags,
+        ])
+        if args.swanlab_name:
+            t_cmd.extend(["--swanlab_name", args.swanlab_name])
+        if args.swanlab_description:
+            t_cmd.extend(["--swanlab_description", args.swanlab_description])
+        if args.swanlab_resume_id:
+            t_cmd.extend(["--swanlab_resume_id", args.swanlab_resume_id])
+
+    if args.benchmark_steps > 0:
+        rc = run_stream(t_cmd, cwd=train_cwd, env=env)
+        sys.exit(rc)
 
     stop_evt = threading.Event()
     sync_lock = threading.Lock()
@@ -190,7 +336,7 @@ def main() -> None:
 
     train_rc = 1
     try:
-        train_rc = run_stream(t_cmd, cwd=str(local_repo / "repos" / "01_2026_BiLaLoRA"), env=env)
+        train_rc = run_stream(t_cmd, cwd=train_cwd, env=env)
     finally:
         stop_evt.set()
         bg_p = active_bg_proc.get("p")
