@@ -792,9 +792,13 @@ def run_train(
         if step % args.val_freq == 0 or step == args.total_iters:
             tv0 = time.perf_counter()
             sdir = vis_dir / f"step_{step:06d}"
-            pr, sr = evaluate_paired(model, val_dl, device)
             pe, se = evaluate_paired(ema_model, val_dl, device, sample_dir=sdir, max_samples_save=4)
-            use_e = pe >= pr
+            if args.val_ema_only:
+                pr, sr = pe, se
+                use_e = True
+            else:
+                pr, sr = evaluate_paired(model, val_dl, device)
+                use_e = pe >= pr
             cp, cs, csrc = (pe, se, "ema") if use_e else (pr, sr, "raw")
             is_best = cp > best_psnr
             if is_best:
@@ -948,6 +952,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--save_freq", type=int, default=5000)
     ap.add_argument("--val_meta", type=str, default="meta_info_val_fast200.txt")
     ap.add_argument("--val_max_samples", type=int, default=None)
+    ap.add_argument("--val_ema_only", action="store_true", default=False,
+                    help="Skip raw-model periodic val (eval EMA only to cut strict-FP32 val time in half)")
     ap.add_argument("--eval_max_samples", type=int, default=None)
     ap.add_argument("--eval_pyiqa", action="store_true", default=True)
     ap.add_argument("--no_eval_pyiqa", action="store_false", dest="eval_pyiqa")
