@@ -126,17 +126,26 @@ def send_bark(
         payload["icon"] = icon
     if url:
         payload["url"] = url
-    try:
-        req = urllib.request.Request(
-            endpoint,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json; charset=utf-8"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return (200 <= resp.status < 300), f"HTTP {resp.status}"
-    except Exception as e:
-        return False, type(e).__name__
+    last_info = "unknown"
+    for delay_s in (0, 3, 8):
+        if delay_s > 0:
+            time.sleep(delay_s)
+        try:
+            req = urllib.request.Request(
+                endpoint,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json; charset=utf-8"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if 200 <= resp.status < 300:
+                    return True, f"HTTP {resp.status}"
+                last_info = f"HTTP {resp.status}"
+                if 400 <= resp.status < 500:
+                    return False, last_info
+        except Exception as e:
+            last_info = type(e).__name__
+    return False, last_info
 
 
 def notify_macos(
@@ -258,10 +267,16 @@ def ensure_initialized() -> Tuple[Dict[str, Any], Dict[str, Any]]:
             "last_probe": {},
             "managed_sessions": {},
             "consec_short_fails": {},
+            "consec_auth_fails": 0,
+            "reap_rclone_err_cnt": {},
+            "last_reclaim": None,
         },
     )
     st.setdefault("managed_sessions", {})
     st.setdefault("consec_short_fails", {})
+    st.setdefault("consec_auth_fails", 0)
+    st.setdefault("reap_rclone_err_cnt", {})
+    st.setdefault("last_reclaim", None)
     return q, st
 
 
@@ -318,40 +333,345 @@ def get_usage_summary(colab_bin: str) -> str:
     return " | ".join(ln.strip() for ln in out.splitlines() if ln.strip())
 
 
+def run_cmd_split(cmd: List[str], timeout: int = 30) -> Tuple[int, str, str]:
+    """Run subprocess keeping stdout and stderr separate (avoids rclone NOTICE pollution)."""
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", f"TIMEOUT({timeout}s)"
+
+
+def get_watch_interval_sec() -> int:
+    """Read StartInterval from installed launchd plist (default 120s if unreadable)."""
+    if PLIST_PATH.is_file():
+        try:
+            txt = PLIST_PATH.read_text(encoding="utf-8")
+            m = re.search(r"<key>StartInterval</key>\s*<integer>(\d+)</integer>", txt)
+            if m:
+                return int(m.group(1))
+        except Exception:
+            pass
+    return 120
+
+
+def format_interval_cn(interval_sec: int) -> str:
+    if interval_sec >= 60 and interval_sec % 60 == 0:
+        return f"每 {interval_sec // 60} 分钟"
+    if interval_sec >= 60:
+        return f"每 {interval_sec / 60:.1f} 分钟"
+    return f"每 {interval_sec} 秒"
+
+
+def format_duration_cn(sec: float) -> str:
+    mins = max(0.0, sec / 60.0)
+    if mins >= 60.0:
+        return f"{mins:.0f} 分钟（{mins / 60.0:.2f}h）"
+    return f"{mins:.1f} 分钟"
+
+
+def extract_extra_arg(job: Optional[Dict[str, Any]], flags: Tuple[str, ...], default: str = "") -> str:
+    if not job:
+        return default
+    extra = job.get("extra_args") or []
+    for i, tok in enumerate(extra):
+        s = str(tok)
+        for fl in flags:
+            if s == fl and i + 1 < len(extra):
+                return str(extra[i + 1]).strip()
+            if s.startswith(fl + "="):
+                return s.split("=", 1)[1].strip()
+    return default
+
+
+def extract_job_total_iters(job: Optional[Dict[str, Any]]) -> int:
+    raw = extract_extra_arg(job, ("--total-iters", "--total_iters", "--stage1-iters", "--stage1_iters"), "0")
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError):
+        return 0
+
+
+def extract_job_save_freq(job: Optional[Dict[str, Any]]) -> int:
+    raw = extract_extra_arg(job, ("--save-freq", "--save_freq"), "1000")
+    try:
+        return max(1, int(float(raw)))
+    except (TypeError, ValueError):
+        return 1000
+
+
+def extract_job_swanlab_project(job: Optional[Dict[str, Any]]) -> str:
+    return extract_extra_arg(job, ("--swanlab-project", "--swanlab_project"), "dehaze") or "dehaze"
+
+
+def build_swanlab_url(project: str, run_id: str = "") -> str:
+    base = SWANLAB_PROJECT_URL.rstrip("/")
+    if project and "/" in base:
+        prefix = base.rsplit("/", 1)[0]
+        base = f"{prefix}/{project}"
+    if run_id:
+        return f"{base}/runs/{run_id}/chart"
+    return base
+
+
+def is_offline_error(text: str) -> bool:
+    t = text.lower()
+    return any(
+        k in t
+        for k in (
+            "timeout(",
+            "timed out",
+            "connectionerror",
+            "connection was lost",
+            "connection reset",
+            "name resolution",
+            "nodename nor servname",
+            "temporary failure in name resolution",
+            "failed to establish a new connection",
+            "network is unreachable",
+            "max retries exceeded",
+            "urlerror",
+            "eof occurred in violation of protocol",
+            "remotedisconnected",
+        )
+    )
+
+
 def remote_done_exists(remote_base: str, run_name: str) -> Optional[bool]:
-    """Return True if DONE.json exists on Drive B, False if confirmed absent, None if rclone unavailable."""
+    """Return True if DONE.json exists on Drive B, False if confirmed absent, None if rclone/network unavailable."""
     rclone_bin = get_rclone_bin()
     if not rclone_bin or not RCLONE_CONF.is_file():
         return None
-    rc, out = run_cmd(
-        [rclone_bin, "lsf", f"{remote_base}/output/{run_name}/DONE.json", "--config", str(RCLONE_CONF), "--retries", "2"],
-        timeout=25,
+    rc, out, err = run_cmd_split(
+        [
+            rclone_bin,
+            "lsf",
+            f"{remote_base}/output/{run_name}",
+            "--max-depth",
+            "1",
+            "--files-only",
+            "--config",
+            str(RCLONE_CONF),
+            "--retries",
+            "3",
+            "--low-level-retries",
+            "8",
+            "--log-level",
+            "ERROR",
+        ],
+        timeout=45,
     )
-    if rc == 0 and "DONE.json" in out:
-        return True
-    if "directory not found" in out.lower() or "object not found" in out.lower() or (rc == 0 and not out.strip()):
+    if rc == 0:
+        files = {ln.strip() for ln in out.splitlines() if ln.strip()}
+        return "DONE.json" in files
+    err_l = (err + "\n" + out).lower()
+    if rc == 3 or "directory not found" in err_l or "object not found" in err_l:
         return False
-    return False
+    return None
 
 
-def remote_latest_step(remote_base: str, run_name: str) -> str:
-    """Best-effort fetch of latest logged step / best PSNR from Drive B."""
+def remote_progress_summary(
+    remote_base: str,
+    run_name: str,
+    total_iters: int = 0,
+    swanlab_project: str = "dehaze",
+    save_freq: int = 1000,
+    fallback_swanlab_id: str = "",
+) -> Dict[str, Any]:
+    """Fetch structured resume progress from Drive B using minimal rclone calls (2 calls max).
+
+    Also falls back to cached tiny metadata (loss.csv/val.csv/swanlab_run_id.txt) when rclone's
+    shared Google Drive client_id temporarily throttles QPM — while keeping DONE.json strictly fresh.
+    """
+    info: Dict[str, Any] = {
+        "done": None,
+        "has_resume": False,
+        "resume_files": [],
+        "ckpt_step": 0,
+        "loss_step": 0,
+        "loss_val": "",
+        "val_step": 0,
+        "best_psnr": "",
+        "best_ssim": "",
+        "swanlab_id": fallback_swanlab_id.strip(),
+        "swanlab_url": build_swanlab_url(swanlab_project, fallback_swanlab_id.strip()),
+        "total_iters": total_iters,
+        "is_resume": False,
+    }
     rclone_bin = get_rclone_bin()
     if not rclone_bin or not RCLONE_CONF.is_file():
-        return "n/a"
-    if remote_done_exists(remote_base, run_name):
-        return "DONE"
-    for rel in ("train/loss.csv", "stage1_base/loss_stage1.csv"):
-        rc, out = run_cmd(
-            [rclone_bin, "cat", f"{remote_base}/output/{run_name}/{rel}", "--config", str(RCLONE_CONF), "--retries", "1"],
-            timeout=20,
+        return info
+
+    cache_dir = STATE_DIR / "meta_cache" / run_name
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    # Never trust a stale cached DONE.json across runs
+    (cache_dir / "DONE.json").unlink(missing_ok=True)
+
+    base_args = [
+        "--config", str(RCLONE_CONF),
+        "--retries", "2",
+        "--low-level-retries", "8",
+        "--log-level", "ERROR",
+    ]
+    # Call 1: single copy of tiny metadata files (total <200 KB) — avoids 4-5 separate root-ID lookups
+    rc_cp, out_cp, err_cp = run_cmd_split(
+        [
+            rclone_bin, "copy",
+            f"{remote_base}/output/{run_name}",
+            str(cache_dir),
+            "--max-depth", "2",
+            "--max-size", "4M",
+            "--include", "/DONE.json",
+            "--include", "/swanlab_run_id.txt",
+            "--include", "/train.log",
+            "--include", "/train/loss.csv",
+            "--include", "/train/val.csv",
+            "--include", "/stage1_base/loss_stage1.csv",
+            "--include", "/stage1_base/val_stage1.csv",
+            "--transfers", "4",
+        ] + base_args,
+        timeout=55,
+    )
+    err_cp_l = (err_cp + "\n" + out_cp).lower()
+    dir_missing = (rc_cp == 3) or ("directory not found" in err_cp_l) or ("object not found" in err_cp_l)
+    if rc_cp == 0:
+        info["done"] = (cache_dir / "DONE.json").is_file()
+    elif dir_missing:
+        info["done"] = False
+
+    # Call 2: single fast lsf of resume/ for .pth existence (skip if output dir missing or already DONE)
+    if not dir_missing and info["done"] is not True:
+        rc_ls, out_ls, _ = run_cmd_split(
+            [rclone_bin, "lsf", f"{remote_base}/output/{run_name}/resume", "--files-only"] + base_args,
+            timeout=35,
         )
-        if rc == 0 and out.strip():
-            lines = [ln.strip() for ln in out.splitlines() if ln.strip() and not ln.startswith("step,")]
+        if rc_ls == 0:
+            res_files = sorted(f"resume/{ln.strip()}" for ln in out_ls.splitlines() if ln.strip().endswith(".pth"))
+            info["resume_files"] = res_files
+            info["has_resume"] = bool(res_files)
+
+    rid_p = cache_dir / "swanlab_run_id.txt"
+    if rid_p.is_file():
+        rid_lines = [ln.strip() for ln in rid_p.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+        if rid_lines:
+            info["swanlab_id"] = rid_lines[-1]
+
+    for rel in ("train/loss.csv", "stage1_base/loss_stage1.csv"):
+        lp = cache_dir / rel
+        if lp.is_file() and lp.stat().st_size > 0:
+            lines = [ln.strip() for ln in lp.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip() and not ln.startswith("step,")]
             if lines:
                 cols = lines[-1].split(",")
-                return f"step {cols[0]} (loss={cols[1]})"
-    return "not started"
+                try:
+                    info["loss_step"] = int(float(cols[0]))
+                except (TypeError, ValueError):
+                    pass
+                if len(cols) > 1:
+                    info["loss_val"] = cols[1].strip()
+            break
+
+    for rel in ("train/val.csv", "stage1_base/val_stage1.csv"):
+        vp = cache_dir / rel
+        if vp.is_file() and vp.stat().st_size > 0:
+            vlines = [ln.strip() for ln in vp.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+            if len(vlines) >= 2:
+                hdr = [h.strip() for h in vlines[0].split(",")]
+                vals = [v.strip() for v in vlines[-1].split(",")]
+                row = dict(zip(hdr, vals))
+                try:
+                    info["val_step"] = int(float(row.get("step", "0")))
+                except (TypeError, ValueError):
+                    pass
+                bp = row.get("best_psnr") or row.get("psnr_ema") or row.get("psnr_raw") or ""
+                bs = row.get("best_ssim") or row.get("ssim_ema") or row.get("ssim_raw") or ""
+                try:
+                    if bp:
+                        info["best_psnr"] = f"{float(bp):.4f}"
+                except ValueError:
+                    info["best_psnr"] = bp
+                try:
+                    if bs:
+                        info["best_ssim"] = f"{float(bs):.4f}"
+                except ValueError:
+                    info["best_ssim"] = bs
+            break
+
+    tlog = cache_dir / "train.log"
+    if tlog.is_file() and tlog.stat().st_size > 0:
+        data_txt = tlog.read_text(encoding="utf-8", errors="ignore")[-65536:]
+        ckpt_hits = [int(m) for m in re.findall(r"Saved rolling resume checkpoint @ step\s+(\d+)", data_txt)]
+        val_hits = [int(m) for m in re.findall(r"\[Train\]\[VAL\]\s+step\s+(\d+)", data_txt)]
+        all_hits = ckpt_hits + val_hits
+        if all_hits:
+            info["ckpt_step"] = max(all_hits)
+
+    if info["has_resume"] and info["ckpt_step"] <= 0:
+        floor_save = (info["loss_step"] // save_freq) * save_freq if (info["loss_step"] > 0 and save_freq > 0) else 0
+        info["ckpt_step"] = max(floor_save, info["val_step"])
+    elif not info["has_resume"] and info["ckpt_step"] > 0 and rc_cp != 0:
+        # Preserve cached resume hint only when live rclone copy was throttled
+        info["has_resume"] = True
+
+    info["swanlab_url"] = build_swanlab_url(swanlab_project, info["swanlab_id"])
+    info["is_resume"] = bool(info["has_resume"] or info["loss_step"] > 0 or info["swanlab_id"])
+    return info
+
+
+def format_progress_cn(prog: Dict[str, Any]) -> str:
+    """Format compact single-line Chinese progress string from remote_progress_summary()."""
+    if prog.get("done") is True:
+        parts = ["DONE.json 已验证"]
+        if prog.get("best_psnr"):
+            ps = f"best {prog['best_psnr']} dB"
+            if prog.get("best_ssim"):
+                ps += f" / {prog['best_ssim']}"
+            parts.append(ps)
+        if prog.get("swanlab_id"):
+            parts.append(f"SwanLab {prog['swanlab_id']}")
+        return " | ".join(parts)
+
+    total = int(prog.get("total_iters") or 0)
+    tot_s = f" / {total}" if total > 0 else ""
+    ckpt_s = int(prog.get("ckpt_step") or 0)
+    loss_s = int(prog.get("loss_step") or 0)
+    parts: List[str] = []
+    if ckpt_s > 0:
+        pct = f" ({100.0 * ckpt_s / total:.1f}%)" if total > 0 else ""
+        extra_log = f"，日志至 {loss_s}" if loss_s > ckpt_s else ""
+        parts.append(f"已存 ckpt step {ckpt_s}{tot_s}{pct}{extra_log}")
+    elif loss_s > 0:
+        lv = f" (loss={prog['loss_val']})" if prog.get("loss_val") else ""
+        parts.append(f"step {loss_s}{tot_s}{lv}")
+    elif prog.get("has_resume"):
+        parts.append("存在 resume 权重")
+    else:
+        parts.append("尚未产生训练步数")
+
+    if prog.get("best_psnr"):
+        vs = f" @ {prog['val_step']}" if prog.get("val_step") else ""
+        ss = f" / {prog['best_ssim']}" if prog.get("best_ssim") else ""
+        parts.append(f"best {prog['best_psnr']} dB{ss}{vs}")
+    if prog.get("swanlab_id"):
+        parts.append(f"SwanLab: {prog['swanlab_id']}")
+    return " | ".join(parts)
+
+
+def remote_latest_step(remote_base: str, run_name: str, job: Optional[Dict[str, Any]] = None) -> str:
+    """Best-effort fetch of latest checkpoint/logged step & best PSNR from Drive B."""
+    prog = remote_progress_summary(
+        remote_base,
+        run_name,
+        total_iters=extract_job_total_iters(job),
+        swanlab_project=extract_job_swanlab_project(job),
+        save_freq=extract_job_save_freq(job),
+    )
+    if prog["done"] is None and not prog["is_resume"]:
+        return "n/a"
+    if prog["done"] is True:
+        return format_progress_cn(prog)
+    if not prog["is_resume"]:
+        return "not started"
+    return format_progress_cn(prog)
 
 
 def launch_job_on_session(
@@ -412,13 +732,15 @@ cleanup() {{
     echo "[wrapper] Clean exit (rc=0); stopping session '${{SESSION}}'..."
     "${{COLAB_BIN}}" stop -s "${{SESSION}}" || true
   else
-    st="$("${{COLAB_BIN}}" status -s "${{SESSION}}" 2>&1 || true)"
+    st="$("${{COLAB_BIN}}" status -s "${{SESSION}}" </dev/null 2>&1 || true)"
     echo "[wrapper] Remote status check: ${{st}}"
-    if echo "${{st}}" | grep -qi "BUSY"; then
+    if echo "${{st}}" | grep -qiE "Status:[[:space:]]*BUSY"; then
       echo "[wrapper] Remote kernel still BUSY (Mac slept or transient websocket drop); keeping '${{SESSION}}' alive!"
+    elif echo "${{st}}" | grep -qiE "Status:[[:space:]]*IDLE"; then
+      echo "[wrapper] Remote kernel explicitly IDLE after exit (rc=${{rc}}); stopping '${{SESSION}}' to save CU..."
+      "${{COLAB_BIN}}" stop -s "${{SESSION}}" </dev/null || true
     else
-      echo "[wrapper] Remote kernel is IDLE/gone after exit (rc=${{rc}}); stopping '${{SESSION}}' to save CU..."
-      "${{COLAB_BIN}}" stop -s "${{SESSION}}" || true
+      echo "[wrapper] Remote status indeterminate/offline/gone (will NOT call colab stop); launchd reaper will reconcile once online."
     fi
   fi
   exit "${{rc}}"
@@ -544,84 +866,252 @@ def _run_tick_locked(dry_run: bool = False) -> int:
     if not ok:
         msg = f"colab sessions failed: {raw_sess[:180]}"
         log_line(f"[tick] ERROR: {msg}")
-        if any(code in raw_sess for code in ("401", "403", "Unauthorized", "Forbidden", "token")):
-            notify_macos("Colab Auth Expired", "Re-authenticate `colab` CLI on Mac.", level="timeSensitive", sound="alarm")
+        offline_hint = is_offline_error(raw_sess)
+        oauth_prompt = "to authorize colab-cli" in raw_sess.lower()
+        explicit_auth = any(code in raw_sess for code in ("401", "403", "Unauthorized", "Forbidden"))
+        if (explicit_auth or oauth_prompt) and not offline_hint:
+            st["consec_auth_fails"] = int(st.get("consec_auth_fails", 0)) + 1
+            if not dry_run:
+                atomic_write_json(STATE_FILE, st)
+            if st["consec_auth_fails"] == 2:
+                notify_macos(
+                    "Colab 认证可能失效",
+                    "连续 2 次探测返回认证异常，请在 Mac 上检查 `colab whoami`。",
+                    level="timeSensitive",
+                    sound="alarm",
+                )
         return 1
 
+    st["consec_auth_fails"] = 0
     usage = get_usage_summary(colab_bin)
     st["last_checked"] = now_iso()
     st["last_usage"] = usage
+    interval_cn = format_interval_cn(get_watch_interval_sec())
 
     live_by_name = {s["name"]: s for s in live_sessions}
     jobs_by_id = {j["id"]: j for j in q.get("jobs", [])}
     managed = st.get("managed_sessions", {})
+    reap_err_cnt = st.setdefault("reap_rclone_err_cnt", {})
 
     # 1. REAP managed sessions (runs EVEN when PAUSE is active to guarantee zero idle CU burn!)
     for sname in list(managed.keys()):
         info = managed[sname]
         jid = info.get("job_id", "")
+        job_obj = jobs_by_id.get(jid)
         rname = info.get("run_name", jid)
+        gpu_tag = info.get("gpu", "GPU")
         launched_ts = float(info.get("launched_ts", 0.0))
-        age_sec = now_ts() - launched_ts
+        age_sec = max(0.0, now_ts() - launched_ts)
+        age_cn = format_duration_cn(age_sec)
+        auto_resume = bool(job_obj.get("auto_resume", True)) if job_obj else True
+        sw_proj = extract_job_swanlab_project(job_obj)
+        total_iters = extract_job_total_iters(job_obj)
+        save_freq = extract_job_save_freq(job_obj)
+        fallback_rid = str(info.get("swanlab_id", "")).strip()
         done = remote_done_exists(remote_base, rname)
 
         if sname not in live_by_name:
-            # Session already ended on server (completed + unassign, 12h timeout, or user stopped)
-            if done:
-                log_line(f"[reap] Managed session '{sname}' ended and DONE.json verified -> marking '{rname}' completed!")
-                if jid in jobs_by_id:
-                    jobs_by_id[jid]["status"] = "completed"
-                    jobs_by_id[jid]["completed_at"] = now_iso()
+            # Session already ended on server (completed + unassign, Colab reclaim/preemption, 12h timeout, or user stopped)
+            if done is None:
+                ecnt = int(reap_err_cnt.get(sname, 0)) + 1
+                reap_err_cnt[sname] = ecnt
+                if ecnt <= 2:
+                    log_line(
+                        f"[reap] Session '{sname}' gone after {age_sec/60:.1f}m, but Drive B check unavailable "
+                        f"({ecnt}/2); deferring classification to next tick."
+                    )
+                    continue
+                log_line(
+                    f"[reap] Session '{sname}' gone after {age_sec/60:.1f}m and Drive B check failed {ecnt}x; "
+                    f"treating as NOT completed (strict DONE.json rule)."
+                )
+            reap_err_cnt.pop(sname, None)
+
+            prog = remote_progress_summary(
+                remote_base,
+                rname,
+                total_iters=total_iters,
+                swanlab_project=sw_proj,
+                save_freq=save_freq,
+                fallback_swanlab_id=fallback_rid,
+            )
+            sw_url = prog["swanlab_url"]
+            rid = prog["swanlab_id"]
+            prog_cn = format_progress_cn(prog)
+
+            if done is True or prog["done"] is True:
+                log_line(f"[reap] Managed session '{sname}' ended and DONE.json verified -> marking '{rname}' completed! ({prog_cn})")
+                if job_obj is not None:
+                    job_obj["status"] = "completed"
+                    job_obj["completed_at"] = now_iso()
                 st["consec_short_fails"].pop(jid, None)
-                notify_macos("Colab 训练完成", f"{rname} 已完成并释放 GPU。", url=SWANLAB_PROJECT_URL, level="timeSensitive", sound="fanfare")
+                notify_macos(
+                    "Colab 训练全部完成",
+                    f"任务：{rname}（{gpu_tag}，本次运行 {age_cn}）\n结果：{prog_cn}\n已验证 DONE.json 并释放 GPU，停止监控该任务。",
+                    url=sw_url,
+                    level="timeSensitive",
+                    sound="fanfare",
+                )
             else:
-                log_line(f"[reap] Managed session '{sname}' gone after {age_sec/60:.1f}m (no DONE.json yet).")
+                log_line(f"[reap] Managed session '{sname}' reclaimed/gone after {age_sec/60:.1f}m (NO DONE.json). Progress: {prog_cn}")
+                st["last_reclaim"] = {
+                    "at": now_iso(),
+                    "session": sname,
+                    "gpu": gpu_tag,
+                    "run_name": rname,
+                    "runtime_min": round(age_sec / 60.0, 1),
+                    "reason": "reclaimed_or_gone",
+                    "ckpt_step": prog["ckpt_step"],
+                    "loss_step": prog["loss_step"],
+                    "best_psnr": prog["best_psnr"],
+                    "swanlab_id": rid,
+                }
+                auto_paused = False
+                cnt = 0
                 if age_sec < SHORT_RUN_FAIL_SEC:
                     cnt = int(st["consec_short_fails"].get(jid, 0)) + 1
                     st["consec_short_fails"][jid] = cnt
                     if cnt >= MAX_CONSEC_SHORT_FAILS and not dry_run:
+                        auto_paused = True
                         PAUSE_FILE.write_text(f"Auto-paused at {now_iso()}: {rname} exited <{SHORT_RUN_FAIL_SEC}s {cnt}x.\n")
                         log_line(f"[safety] Auto-PAUSED after {cnt} consecutive short failures on '{rname}'!")
-                        notify_macos("Colab 监控已自动暂停", f"{rname} 连续 {cnt} 次快速失败，请检查日志。", level="timeSensitive", sound="alarm")
                 else:
                     st["consec_short_fails"][jid] = 0
-                if jid in jobs_by_id and jobs_by_id[jid].get("status") == "running":
-                    jobs_by_id[jid]["status"] = "pending" if jobs_by_id[jid].get("auto_resume", True) else "stopped"
+
+                if job_obj is not None and job_obj.get("status") == "running":
+                    job_obj["status"] = "pending" if auto_resume else "stopped"
+
+                if not dry_run:
+                    sw_hint = f"SwanLab 接续 {rid}，不新建 run" if rid else "SwanLab 自动接续"
+                    gpus_txt = "/".join(job_obj.get("gpu_priority", ["A100"])) if job_obj else gpu_tag
+                    if auto_paused:
+                        notify_macos(
+                            "Colab GPU 连续异常，已自动暂停",
+                            f"任务：{rname} 连续 {cnt} 次运行不足 {SHORT_RUN_FAIL_SEC//60} 分钟即退出。\n进度：{prog_cn}\n请检查 daemon/runner 日志后执行 dcolab resume。",
+                            url=sw_url,
+                            level="timeSensitive",
+                            sound="alarm",
+                        )
+                    elif PAUSE_FILE.is_file():
+                        notify_macos(
+                            f"Colab {gpu_tag} 已被回收（未完成）",
+                            f"任务：{rname}（运行 {age_cn}）\n进度：{prog_cn}\n当前监控处于暂停状态（无 DONE.json，未标记完成）。",
+                            url=sw_url,
+                            level="timeSensitive",
+                            sound="anticipate",
+                        )
+                    elif auto_resume:
+                        notify_macos(
+                            f"Colab {gpu_tag} 已被回收（未完成）",
+                            f"任务：{rname}（本次运行 {age_cn}）\n进度：{prog_cn}\n已自动恢复{interval_cn}监控 {gpus_txt}，抢到后将自动续训（{sw_hint}）。",
+                            url=sw_url,
+                            level="timeSensitive",
+                            sound="anticipate",
+                        )
+                    else:
+                        notify_macos(
+                            f"Colab {gpu_tag} 已被回收（未完成）",
+                            f"任务：{rname}（本次运行 {age_cn}）\n进度：{prog_cn}\n未开启 auto_resume，已标记 stopped（无 DONE.json）。",
+                            url=sw_url,
+                            level="timeSensitive",
+                            sound="anticipate",
+                        )
             if not dry_run:
                 managed.pop(sname, None)
             continue
 
+        reap_err_cnt.pop(sname, None)
         # Session is still alive on Colab server
         kstate, _ = get_session_kernel_state(colab_bin, sname)
-        if done:
+        if done is True:
             log_line(f"[reap] DONE.json detected for '{rname}' while '{sname}' ({kstate}) is still alive -> stopping GPU!")
             if not dry_run:
+                prog = remote_progress_summary(
+                    remote_base,
+                    rname,
+                    total_iters=total_iters,
+                    swanlab_project=sw_proj,
+                    save_freq=save_freq,
+                    fallback_swanlab_id=fallback_rid,
+                )
                 run_cmd([colab_bin, "stop", "-s", sname], timeout=45)
                 managed.pop(sname, None)
                 live_by_name.pop(sname, None)
-                if jid in jobs_by_id:
-                    jobs_by_id[jid]["status"] = "completed"
-                    jobs_by_id[jid]["completed_at"] = now_iso()
+                if job_obj is not None:
+                    job_obj["status"] = "completed"
+                    job_obj["completed_at"] = now_iso()
                 st["consec_short_fails"].pop(jid, None)
-                notify_macos("Colab 训练完成", f"{rname} 已完成并停止会话 '{sname}'。", url=SWANLAB_PROJECT_URL, level="timeSensitive", sound="fanfare")
+                notify_macos(
+                    "Colab 训练全部完成",
+                    f"任务：{rname}（{gpu_tag}，运行 {age_cn}）\n结果：{format_progress_cn(prog)}\n已验证 DONE.json 并主动停止会话 '{sname}' 释放 GPU。",
+                    url=prog["swanlab_url"],
+                    level="timeSensitive",
+                    sound="fanfare",
+                )
         elif kstate == "IDLE" and age_sec >= REAP_GRACE_SEC:
             log_line(f"[reap] Managed session '{sname}' is IDLE after {age_sec/60:.1f}m (no DONE.json) -> stopping to prevent idle CU burn!")
             if not dry_run:
                 run_cmd([colab_bin, "stop", "-s", sname], timeout=45)
                 managed.pop(sname, None)
                 live_by_name.pop(sname, None)
+                prog = remote_progress_summary(
+                    remote_base,
+                    rname,
+                    total_iters=total_iters,
+                    swanlab_project=sw_proj,
+                    save_freq=save_freq,
+                    fallback_swanlab_id=fallback_rid,
+                )
+                prog_cn = format_progress_cn(prog)
+                rid = prog["swanlab_id"]
+                st["last_reclaim"] = {
+                    "at": now_iso(),
+                    "session": sname,
+                    "gpu": gpu_tag,
+                    "run_name": rname,
+                    "runtime_min": round(age_sec / 60.0, 1),
+                    "reason": "idle_without_done",
+                    "ckpt_step": prog["ckpt_step"],
+                    "loss_step": prog["loss_step"],
+                    "best_psnr": prog["best_psnr"],
+                    "swanlab_id": rid,
+                }
+                auto_paused = False
+                cnt = 0
                 if age_sec < SHORT_RUN_FAIL_SEC:
                     cnt = int(st["consec_short_fails"].get(jid, 0)) + 1
                     st["consec_short_fails"][jid] = cnt
                     if cnt >= MAX_CONSEC_SHORT_FAILS:
+                        auto_paused = True
                         PAUSE_FILE.write_text(f"Auto-paused at {now_iso()}: {rname} went IDLE <{SHORT_RUN_FAIL_SEC}s {cnt}x.\n")
                         log_line(f"[safety] Auto-PAUSED after {cnt} consecutive short failures on '{rname}'!")
-                        notify_macos("Colab 监控已自动暂停", f"{rname} 连续 {cnt} 次快速变为空闲，请检查日志。", level="timeSensitive", sound="alarm")
                 else:
                     st["consec_short_fails"][jid] = 0
-                if jid in jobs_by_id:
-                    jobs_by_id[jid]["status"] = "pending" if jobs_by_id[jid].get("auto_resume", True) else "stopped"
-                notify_macos("Colab 空闲 GPU 已释放", f"已停止空闲会话 '{sname}'（{rname}，运行 {age_sec/60:.0f}m）。", url=SWANLAB_PROJECT_URL)
+                if job_obj is not None:
+                    job_obj["status"] = "pending" if auto_resume else "stopped"
+                sw_hint = f"SwanLab 接续 {rid}，不新建 run" if rid else "SwanLab 自动接续"
+                gpus_txt = "/".join(job_obj.get("gpu_priority", ["A100"])) if job_obj else gpu_tag
+                if auto_paused:
+                    notify_macos(
+                        "Colab 训练连续异常，已停机并暂停",
+                        f"已释放空闲会话 '{sname}'（{rname} 连续 {cnt} 次快速变为空闲）。\n进度：{prog_cn}\n请检查日志后执行 dcolab resume。",
+                        url=prog["swanlab_url"],
+                        level="timeSensitive",
+                        sound="alarm",
+                    )
+                else:
+                    next_note = (
+                        f"已自动恢复{interval_cn}监控 {gpus_txt} 准备续训（{sw_hint}）。"
+                        if (auto_resume and not PAUSE_FILE.is_file())
+                        else "未自动续训（已暂停或 auto_resume=false）。"
+                    )
+                    notify_macos(
+                        f"Colab {gpu_tag} 训练中断/空闲（已停机止损）",
+                        f"任务：{rname}（运行 {age_cn}，无 DONE.json）\n进度：{prog_cn}\n已释放会话 '{sname}'；{next_note}",
+                        url=prog["swanlab_url"],
+                        level="timeSensitive",
+                        sound="alarm",
+                    )
 
     # 2. ACTIVE GUARD: do not open duplicate GPU if any managed session or high-tier GPU is active
     if managed:
@@ -633,10 +1123,11 @@ def _run_tick_locked(dry_run: bool = False) -> int:
             atomic_write_json(STATE_FILE, st)
         return 0
 
-    for s in live_sessions:
+    for s in live_by_name.values():
         if s["hardware"] in ("A100", "H100", "G4"):
             log_line(f"[tick] Unmanaged high-tier session already active: {s['raw']} -> skipping probe to avoid duplicate CU burn.")
             if not dry_run:
+                atomic_write_json(QUEUE_FILE, q)
                 atomic_write_json(STATE_FILE, st)
             return 0
 
@@ -656,7 +1147,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
             continue
         if j.get("status") in ("completed", "stopped"):
             continue
-        if remote_done_exists(remote_base, j["run_name"]):
+        if remote_done_exists(remote_base, j["run_name"]) is True:
             log_line(f"[queue] '{j['run_name']}' already has DONE.json on Drive B -> marking completed.")
             j["status"] = "completed"
             j["completed_at"] = now_iso()
@@ -726,24 +1217,56 @@ def _run_tick_locked(dry_run: bool = False) -> int:
     # 6. LAUNCH LID-CLOSE-SAFE TRAINING
     try:
         launch_info = launch_job_on_session(colab_bin, repo_dir, next_job, allocated_gpu)
+        total_iters = extract_job_total_iters(next_job)
+        sw_proj = extract_job_swanlab_project(next_job)
+        save_freq = extract_job_save_freq(next_job)
+        prog = remote_progress_summary(
+            remote_base,
+            next_job["run_name"],
+            total_iters=total_iters,
+            swanlab_project=sw_proj,
+            save_freq=save_freq,
+        )
+        launch_info["is_resume"] = prog["is_resume"]
+        launch_info["resume_from_step"] = int(prog["ckpt_step"] or prog["loss_step"] or 0)
+        launch_info["swanlab_id"] = prog["swanlab_id"]
         managed[session_name] = launch_info
         next_job["status"] = "running"
         next_job["last_launched_at"] = launch_info["launched_at"]
         next_job["last_gpu"] = allocated_gpu
         atomic_write_json(QUEUE_FILE, q)
         atomic_write_json(STATE_FILE, st)
+        mode_tag = "AUTO-RESUME" if prog["is_resume"] else "FRESH-START"
+        prog_cn = format_progress_cn(prog)
         log_line(
-            f"[launch] Started '{next_job['run_name']}' on {allocated_gpu} "
+            f"[launch] Started '{next_job['run_name']}' [{mode_tag}] on {allocated_gpu} "
             f"(kernel={launch_info['initial_kernel_state']}, pid={launch_info['local_pid']}, "
-            f"log={launch_info['local_log']}, url={launch_info['colab_url']})"
+            f"progress='{prog_cn}', log={launch_info['local_log']}, url={launch_info['colab_url']})"
         )
-        notify_macos(
-            f"已抢到 Colab {allocated_gpu} 并开训",
-            f"任务：{next_job['run_name']}\n内核：{launch_info['initial_kernel_state']}（可放心合盖 Mac，点击看 SwanLab）",
-            url=SWANLAB_PROJECT_URL,
-            level="timeSensitive",
-            sound="bell",
-        )
+        if prog["is_resume"]:
+            rid = prog["swanlab_id"]
+            sw_line = f"SwanLab：接续 {rid}（不新建 run）" if rid else "SwanLab：自动接续已有记录"
+            notify_macos(
+                f"已抢到 Colab {allocated_gpu}，启动自动续训",
+                f"任务：{next_job['run_name']}（第 #{attempt} 次探测命中）\n"
+                f"续训起点：{prog_cn}\n"
+                f"{sw_line}\n"
+                f"内核：{launch_info['initial_kernel_state']}（可放心合盖 Mac，点击直达 SwanLab）",
+                url=prog["swanlab_url"],
+                level="timeSensitive",
+                sound="bell",
+            )
+        else:
+            tot_line = f"目标：0 / {total_iters} 步\n" if total_iters > 0 else ""
+            notify_macos(
+                f"已抢到 Colab {allocated_gpu}，开始训练",
+                f"任务：{next_job['run_name']}（第 #{attempt} 次探测命中）\n"
+                f"{tot_line}"
+                f"内核：{launch_info['initial_kernel_state']}（可放心合盖 Mac，点击看 SwanLab）",
+                url=prog["swanlab_url"],
+                level="timeSensitive",
+                sound="bell",
+            )
         return 0
     except Exception as e:
         log_line(f"[launch] ERROR launching '{next_job['run_name']}' on {allocated_gpu}: {e} -> stopping session to prevent idle burn!")
@@ -792,11 +1315,19 @@ def cmd_status(args: argparse.Namespace) -> int:
     elif st.get("last_checked"):
         print(f"Last Check : {st.get('last_checked')}")
 
+    lr = st.get("last_reclaim") or {}
+    if lr:
+        print(
+            f"LastEvent  : {lr.get('reason')} @ {lr.get('at')} | {lr.get('run_name')} "
+            f"({lr.get('gpu')}, {lr.get('runtime_min')}m, ckpt={lr.get('ckpt_step')}, "
+            f"best={lr.get('best_psnr') or 'n/a'} dB, swanlab={lr.get('swanlab_id') or 'n/a'})"
+        )
+
     print(f"\nQueue ({QUEUE_FILE}):")
     for i, j in enumerate(q.get("jobs", []), 1):
         en = "on" if j.get("enabled", True) else "off"
         gpus = ">".join(j.get("gpu_priority", ["A100", "H100"]))
-        prog = remote_latest_step(remote_base, j["run_name"]) if not args.fast else "(skipped --fast)"
+        prog = remote_latest_step(remote_base, j["run_name"], job=j) if not args.fast else "(skipped --fast)"
         print(f"  {i}. [{j.get('status','pending'):9s}] ({en:3s}) {j['run_name']} | model={j['model']} | gpus={gpus} | drive={prog}")
     return 0
 
@@ -871,17 +1402,21 @@ def write_launchd_plist(interval_sec: int) -> None:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     bin_dir = STATE_DIR / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
-    # Stage copies outside ~/Desktop so macOS launchd is never blocked by Desktop TCC restrictions
+    # Stage copies atomically outside ~/Desktop so macOS launchd is never blocked by Desktop TCC restrictions
     src_daemon = Path(__file__).resolve()
     dst_daemon = bin_dir / "a100_daemon.py"
     if src_daemon != dst_daemon.resolve():
-        shutil.copy2(src_daemon, dst_daemon)
-        os.chmod(dst_daemon, 0o755)
+        tmp_d = bin_dir / ".a100_daemon.py.tmp"
+        shutil.copy2(src_daemon, tmp_d)
+        os.chmod(tmp_d, 0o755)
+        os.replace(tmp_d, dst_daemon)
     src_runner = src_daemon.parent / "colab_train_runner.py"
     dst_runner = bin_dir / "colab_train_runner.py"
     if src_runner.is_file() and src_runner != dst_runner.resolve():
-        shutil.copy2(src_runner, dst_runner)
-        os.chmod(dst_runner, 0o755)
+        tmp_r = bin_dir / ".colab_train_runner.py.tmp"
+        shutil.copy2(src_runner, tmp_r)
+        os.chmod(tmp_r, 0o755)
+        os.replace(tmp_r, dst_runner)
     py = sys.executable
     script = str(dst_daemon)
     plist = f"""<?xml version="1.0" encoding="UTF-8"?>

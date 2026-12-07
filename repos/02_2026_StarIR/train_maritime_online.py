@@ -301,31 +301,143 @@ class SwanLabTracker:
                     kw["id"] = resume_id
             return kw
 
-        init_kwargs = _build_kwargs(args.swanlab_mode, allow_resume=True)
-        try:
-            self.run = swanlab.init(**init_kwargs)
-            self.resumed_existing = bool(init_kwargs.get("resume") == "must")
-            self.mode_used = args.swanlab_mode
-        except Exception as e:
-            if args.swanlab_mode == "online":
-                logger.warning(
-                    f"[SwanLab] Online init failed ({e}); falling back to mode='offline' "
-                    f"(local logs saved under {out_dir / 'swanlog'} for later `swanlab sync`)."
-                )
+        def _resolve_workspace() -> str:
+            ws = getattr(args, "swanlab_workspace", "").strip()
+            if ws:
+                return ws
+            try:
+                from swanlab.api import Api
+                api_obj = Api()
+                for attr in ("username", "default_workspace"):
+                    v = getattr(api_obj, attr, "")
+                    if isinstance(v, str) and v.strip():
+                        return v.strip()
+            except Exception:
+                pass
+            netrc_p = Path.home() / ".swanlab" / ".netrc"
+            if netrc_p.is_file():
                 try:
-                    self.run = swanlab.init(**_build_kwargs("offline", allow_resume=False))
-                    self.resumed_existing = False
-                    self.mode_used = "offline"
-                except Exception as e2:
-                    logger.warning(f"[SwanLab] Offline fallback also failed ({e2}); disabling SwanLab.")
-                    self.enabled = False
-                    return
+                    import netrc
+                    nr = netrc.netrc(str(netrc_p))
+                    for host in ("api.swanlab.cn", "swanlab.cn"):
+                        auth = nr.authenticators(host)
+                        if auth and auth[0]:
+                            return str(auth[0]).strip()
+                except Exception:
+                    pass
+            return ""
+
+        def _has_local_csv_history() -> bool:
+            for rel in ("train/loss.csv", "stage1_base/loss_stage1.csv"):
+                lp = out_dir / rel
+                if lp.is_file() and lp.stat().st_size > 0:
+                    try:
+                        lines = [ln for ln in lp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                        if len(lines) > 1:
+                            return True
+                    except Exception:
+                        pass
+            return False
+
+        def _try_delete_cloud_run(run_id_to_del: str) -> bool:
+            ws = _resolve_workspace()
+            if not ws or not run_id_to_del:
+                return False
+            try:
+                from swanlab.api import Api
+                ok_del = bool(Api().run(f"{ws}/{args.swanlab_project}/{run_id_to_del}").delete(commit=True))
+                if ok_del:
+                    logger.warning(
+                        f"[SwanLab] Deleted unresumable cloud run {ws}/{args.swanlab_project}/{run_id_to_del} "
+                        f"so a single clean replacement run can be backfilled from CSV."
+                    )
+                return ok_del
+            except Exception as de:
+                logger.warning(f"[SwanLab] Could not delete cloud run {run_id_to_del}: {de}")
+                return False
+
+        init_kwargs = _build_kwargs(args.swanlab_mode, allow_resume=True)
+        requested_resume_id = str(init_kwargs.get("id", "")).strip() if init_kwargs.get("resume") == "must" else ""
+        last_err: Optional[Exception] = None
+        max_init_tries = 3 if args.swanlab_mode == "online" else 1
+        for attempt_i in range(max_init_tries):
+            try:
+                self.run = swanlab.init(**init_kwargs)
+                self.resumed_existing = bool(requested_resume_id)
+                self.mode_used = args.swanlab_mode
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+                err_l = str(e).lower()
+                is_missing = any(k in err_l for k in ("does not exist", "404", "not found", "disabled_resource"))
+                is_auth = any(k in err_l for k in ("401", "403", "unauthorized", "forbidden", "api key"))
+                if is_missing or is_auth or attempt_i + 1 >= max_init_tries:
+                    break
+                wait_s = 3 * (attempt_i + 1)
+                logger.warning(
+                    f"[SwanLab] Online init attempt {attempt_i+1}/{max_init_tries} failed ({e}); retrying in {wait_s}s..."
+                )
+                time.sleep(wait_s)
+
+        if last_err is not None:
+            if args.swanlab_mode == "online":
+                err_l = str(last_err).lower()
+                is_missing = bool(requested_resume_id) and any(
+                    k in err_l for k in ("does not exist", "404", "not found", "disabled_resource")
+                )
+                is_net_or_auth = any(
+                    k in err_l
+                    for k in ("connection", "timeout", "timed out", "dns", "401", "403", "unauthorized", "forbidden", "netrc", "api key", "max retries")
+                )
+                allow_fresh_online = False
+                if is_missing:
+                    logger.warning(
+                        f"[SwanLab] Previous run '{requested_resume_id}' no longer exists on cloud ({last_err}); "
+                        f"creating a single fresh online run to backfill from CSV."
+                    )
+                    allow_fresh_online = True
+                elif (
+                    requested_resume_id
+                    and not is_net_or_auth
+                    and getattr(args, "swanlab_replace_on_resume_fail", True)
+                    and _has_local_csv_history()
+                ):
+                    logger.warning(
+                        f"[SwanLab] resume='must' failed for '{requested_resume_id}' ({last_err}); "
+                        f"attempting delete-and-replace so the dashboard keeps only ONE run..."
+                    )
+                    allow_fresh_online = _try_delete_cloud_run(requested_resume_id)
+
+                if allow_fresh_online:
+                    try:
+                        self.run = swanlab.init(**_build_kwargs("online", allow_resume=False))
+                        self.resumed_existing = False
+                        self.mode_used = "online"
+                        last_err = None
+                    except Exception as e_rep:
+                        last_err = e_rep
+
+                if last_err is not None:
+                    logger.warning(
+                        f"[SwanLab] Online init failed ({last_err}); falling back to mode='offline' "
+                        f"(preserving existing swanlab_run_id.txt to avoid duplicate cloud runs; "
+                        f"local logs saved under {out_dir / 'swanlog'})."
+                    )
+                    try:
+                        self.run = swanlab.init(**_build_kwargs("offline", allow_resume=False))
+                        self.resumed_existing = False
+                        self.mode_used = "offline"
+                    except Exception as e2:
+                        logger.warning(f"[SwanLab] Offline fallback also failed ({e2}); disabling SwanLab.")
+                        self.enabled = False
+                        return
             else:
-                logger.warning(f"[SwanLab] Init failed ({e}); disabling SwanLab.")
+                logger.warning(f"[SwanLab] Init failed ({last_err}); disabling SwanLab.")
                 self.enabled = False
                 return
 
-        rid = getattr(self.run, "id", "") or ""
+        rid = (getattr(self.run, "id", "") or requested_resume_id or "").strip()
         if rid and self.mode_used == "online":
             self.run_id_file.write_text(str(rid) + "\n", encoding="utf-8")
         public_info = getattr(self.run, "public", None)
@@ -333,6 +445,8 @@ class SwanLabTracker:
             cloud_obj = getattr(public_info, "cloud", None)
             if cloud_obj is not None:
                 self.cloud_url = getattr(cloud_obj, "experiment_url", "") or ""
+        if not self.cloud_url:
+            self.cloud_url = str(getattr(self.run, "url", "") or "")
         url_str = f" | url={self.cloud_url}" if self.cloud_url else ""
         logger.info(
             f"[SwanLab] Initialized project={args.swanlab_project} name={exp_name} "
@@ -1742,6 +1856,13 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--swanlab_resume_id", type=str, default="")
     ap.add_argument("--swanlab_backfill_csv", action="store_true", default=True)
     ap.add_argument("--no_swanlab_backfill_csv", action="store_false", dest="swanlab_backfill_csv")
+    ap.add_argument(
+        "--swanlab_replace_on_resume_fail",
+        action="store_true",
+        default=True,
+        help="If resume='must' is rejected by server (not network/auth), delete old cloud run and backfill CSV into one fresh run",
+    )
+    ap.add_argument("--no_swanlab_replace_on_resume_fail", action="store_false", dest="swanlab_replace_on_resume_fail")
     return ap.parse_args()
 
 

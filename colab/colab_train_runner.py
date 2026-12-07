@@ -36,6 +36,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 from collections import deque
 from pathlib import Path
@@ -157,17 +158,25 @@ def send_bark_remote(cfg: dict | None, title: str, body: str, url: str = "", lev
         payload["sound"] = snd
     if url:
         payload["url"] = url
-    try:
-        req = urllib.request.Request(
-            endpoint,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json; charset=utf-8"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            print(f"[runner] Bark push sent (HTTP {resp.status}).", flush=True)
-    except Exception as e:
-        print(f"[runner] Bark push warning ({type(e).__name__}).", flush=True)
+    last_err = ""
+    for attempt, delay_s in enumerate((0, 3, 8), start=1):
+        if delay_s > 0:
+            time.sleep(delay_s)
+        try:
+            req = urllib.request.Request(
+                endpoint,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json; charset=utf-8"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if 200 <= resp.status < 300:
+                    print(f"[runner] Bark push sent (HTTP {resp.status}).", flush=True)
+                    return
+                last_err = f"HTTP {resp.status}"
+        except Exception as e:
+            last_err = type(e).__name__
+    print(f"[runner] Bark push warning after 3 attempts ({last_err}).", flush=True)
 
 
 def install_swanlab_netrc(src_path: str) -> bool:
@@ -334,6 +343,15 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     if args.resume != "none" and args.benchmark_steps <= 0:
         run_stream(["bash", sync_sh, "pull-resume", args.run_name, str(out_dir)], env=env)
+        rid_p = out_dir / "swanlab_run_id.txt"
+        restored_rid = rid_p.read_text(encoding="utf-8").strip() if rid_p.is_file() else ""
+        resume_pths = sorted((out_dir / "resume").glob("*.pth")) if (out_dir / "resume").is_dir() else []
+        if restored_rid or resume_pths:
+            print(
+                f"[runner] Restored Drive B resume state: ckpts={[p.name for p in resume_pths]}, "
+                f"swanlab_run_id={restored_rid or '(none)'} (will resume same run via resume='must').",
+                flush=True,
+            )
 
     # 5. Build model-specific or generic training command
     cpus = os.cpu_count() or 2
@@ -554,8 +572,9 @@ def main() -> None:
             nxt_cmd = _adjust_cmd_on_oom(cur_cmd)
             if nxt_cmd is None:
                 break
-            # If OOM happened before step 1, drop empty crashed swanlab_run_id.txt so retry starts a fresh run
-            if not _has_trained_steps():
+            # If OOM happened before step 1 on a brand-new run, drop empty crashed swanlab_run_id.txt
+            has_resume_ckpt = (out_dir / "resume").is_dir() and any((out_dir / "resume").glob("*.pth"))
+            if not _has_trained_steps() and not has_resume_ckpt:
                 (out_dir / "swanlab_run_id.txt").unlink(missing_ok=True)
             cur_cmd = nxt_cmd
     finally:
@@ -587,8 +606,13 @@ def main() -> None:
         if bark_cfg is not None:
             rid_file = out_dir / "swanlab_run_id.txt"
             rid = rid_file.read_text(encoding="utf-8").strip() if rid_file.is_file() else ""
-            sw_url = f"https://swanlab.cn/@xieyh/{args.swanlab_project}/runs/{rid}" if rid else f"https://swanlab.cn/@xieyh/{args.swanlab_project}"
-            if train_rc == 0 and (out_dir / "DONE.json").is_file():
+            sw_url = (
+                f"https://swanlab.cn/@xieyh/{args.swanlab_project}/runs/{rid}/chart"
+                if rid
+                else f"https://swanlab.cn/@xieyh/{args.swanlab_project}"
+            )
+            done_ok = (train_rc == 0) and (out_dir / "DONE.json").is_file()
+            if done_ok:
                 metric_note = ""
                 sf = out_dir / "final_eval" / "final_summary.json"
                 if sf.is_file():
@@ -602,19 +626,22 @@ def main() -> None:
                             metric_note = f"\n{first_arm}: val={sv} dB, test={st_v} dB"
                     except Exception:
                         pass
+                sw_note = f"\nSwanLab: {rid}" if rid else ""
                 send_bark_remote(
                     bark_cfg,
-                    f"Colab 训练完成 ({gpu_tag})",
-                    f"{args.run_name} 已同步 Drive B 并清理中间续训权重。{metric_note}",
+                    f"Colab 训练全部完成 ({gpu_tag})",
+                    f"{args.run_name} 已验证 DONE.json，同步 Drive B 并清理中间续训权重。{metric_note}{sw_note}",
                     url=sw_url,
                     level="timeSensitive",
                     sound="fanfare",
                 )
             else:
+                reason = f"退出码 rc={train_rc}" if train_rc != 0 else "未生成 DONE.json（未完全训练完成）"
+                sw_note = f"SwanLab 保持接续 {rid}" if rid else "SwanLab 未绑定 ID"
                 send_bark_remote(
                     bark_cfg,
-                    f"Colab 训练中断 ({gpu_tag})",
-                    f"{args.run_name} 退出码 rc={train_rc}，已完成最终 Drive B 同步。",
+                    f"Colab 训练中断/未完成 ({gpu_tag})",
+                    f"{args.run_name} {reason}，已完成最终 Drive B 同步。\n本地守护将继续监控并自动续训（{sw_note}）。",
                     url=sw_url,
                     level="timeSensitive",
                     sound="alarm",
