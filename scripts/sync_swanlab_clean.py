@@ -175,22 +175,30 @@ def _downsample_val(
     if exact_stride:
         return exact, None
 
-    expected_ticks = max(1, last_s // val_freq)
-    matched_ticks = sum(1 for s in steps if s % val_freq == 0)
-    if matched_ticks >= max(1, (expected_ticks + 1) // 2):
-        if matched_ticks == expected_ticks:
-            return exact, None
-        # Also pick exact or within minor tolerance for missing interior ticks
+    expected_ticks = list(range(val_freq, last_s + 1, val_freq))
+    matched_ticks = sum(1 for t in expected_ticks if t in points)
+    if matched_ticks == len(expected_ticks):
         return exact, None
 
-    # Incompatible stride (e.g. 03 MDST at 2k, 4k, 6k, 8k, 10k vs target 5k):
-    # pick closest actual validation row to each k * val_freq tick (never fabricates step numbers).
+    # For each k * val_freq tick, keep the exact step if present; otherwise pick the
+    # closest actual validation row within val_freq // 2 (never fabricates step numbers).
+    # Handles incompatible historical strides such as 03_MDST's 2k grid vs target 5k.
     picked: Dict[int, Dict[str, float]] = {last_s: points[last_s]}
-    for tick in range(val_freq, last_s + 1, val_freq):
-        best_s = min(steps, key=lambda s: (abs(s - tick), s))
-        if abs(best_s - tick) <= val_freq // 2:
-            picked[best_s] = points[best_s]
-    note = f"val stride nearest-match to {val_freq} ({len(steps)}->{len(picked)} pts, real steps kept)"
+    used_nearest = False
+    for tick in expected_ticks:
+        if tick in points:
+            picked[tick] = points[tick]
+        else:
+            best_s = min(steps, key=lambda s: (abs(s - tick), s))
+            if abs(best_s - tick) <= val_freq // 2:
+                picked[best_s] = points[best_s]
+                if best_s != tick:
+                    used_nearest = True
+    note = (
+        f"val stride aligned to {val_freq} ({len(steps)}->{len(picked)} pts, real steps kept)"
+        if used_nearest
+        else None
+    )
     return dict(sorted(picked.items())), note
 
 
@@ -418,6 +426,7 @@ def parse_output_dir(
                 )
                 if vp:
                     run.val_points[g_step] = vp
+            run.train_raw_count += len(s2_rows)
             run.val_raw_count += len(s2_rows)
             if upload_images and s2_steps:
                 s2_sdir = out_dir / "stage2_lora" / "val_samples"
