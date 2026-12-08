@@ -136,7 +136,7 @@ def load_and_unlink_bark_cfg(notify_json_path: str) -> dict | None:
             p.unlink(missing_ok=True)
     env_url = os.environ.get("BARK_URL", "").strip()
     if cfg is None and env_url:
-        cfg = {"enabled": True, "url": env_url, "group": "DehazeBench", "default_sound": "bell", "is_archive": 1}
+        cfg = {"enabled": True, "url": env_url, "group": "DehazeBench", "default_sound": "shake", "is_archive": 1}
     if cfg is not None:
         print("[runner] Loaded Bark phone notification config into memory (temp file removed).", flush=True)
     return cfg
@@ -153,7 +153,7 @@ def send_bark_remote(cfg: dict | None, title: str, body: str, url: str = "", lev
         "level": level,
         "isArchive": int(cfg.get("is_archive", 1)),
     }
-    snd = sound or str(cfg.get("default_sound", "")).strip()
+    snd = sound or str(cfg.get("default_sound", "shake")).strip()
     if snd:
         payload["sound"] = snd
     if url:
@@ -633,7 +633,7 @@ def main() -> None:
                     f"{args.run_name} 已验证 DONE.json，同步 Drive B 并清理中间续训权重。{metric_note}{sw_note}",
                     url=sw_url,
                     level="timeSensitive",
-                    sound="fanfare",
+                    sound="shake",
                 )
             else:
                 reason = f"退出码 rc={train_rc}" if train_rc != 0 else "未生成 DONE.json（未完全训练完成）"
@@ -644,7 +644,7 @@ def main() -> None:
                     f"{args.run_name} {reason}，已完成最终 Drive B 同步。\n本地守护将继续监控并自动续训（{sw_note}）。",
                     url=sw_url,
                     level="timeSensitive",
-                    sound="alarm",
+                    sound="shake",
                 )
 
     print(f"\n[runner] Finished with exit code {train_rc}.", flush=True)

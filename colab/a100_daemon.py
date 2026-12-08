@@ -121,7 +121,7 @@ def send_bark(
         "level": level,
         "isArchive": int(b.get("is_archive", 1)),
     }
-    snd = sound or str(b.get("default_sound", "")).strip()
+    snd = sound or str(b.get("default_sound", "shake")).strip()
     if snd:
         payload["sound"] = snd
     icon = str(b.get("icon", "")).strip()
@@ -1015,7 +1015,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                     "Colab 认证可能失效",
                     "连续 2 次探测返回认证异常，请在 Mac 上检查 `colab whoami`。",
                     level="timeSensitive",
-                    sound="alarm",
+                    sound="shake",
                 )
         return 1
 
@@ -1094,7 +1094,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                     f"任务：{rname}（{gpu_tag}，本次运行 {age_cn}）\n结果：{prog_cn}\n已验证 DONE.json 并释放 GPU，停止监控该任务。",
                     url=sw_url,
                     level="timeSensitive",
-                    sound="fanfare",
+                    sound="shake",
                 )
             else:
                 log_line(f"[reap] Managed session '{sname}' reclaimed/gone after {age_sec/60:.1f}m (NO DONE.json). Progress: {prog_cn}")
@@ -1134,7 +1134,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                             f"任务：{rname} 连续 {cnt} 次运行不足 {SHORT_RUN_FAIL_SEC//60} 分钟即退出。\n进度：{prog_cn}\n请检查 daemon/runner 日志后执行 dcolab resume。",
                             url=sw_url,
                             level="timeSensitive",
-                            sound="alarm",
+                            sound="shake",
                         )
                     elif PAUSE_FILE.is_file():
                         notify_macos(
@@ -1142,7 +1142,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                             f"任务：{rname}（运行 {age_cn}）\n进度：{prog_cn}\n当前监控处于暂停状态（无 DONE.json，未标记完成）。",
                             url=sw_url,
                             level="timeSensitive",
-                            sound="anticipate",
+                            sound="shake",
                         )
                     elif auto_resume:
                         notify_macos(
@@ -1150,7 +1150,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                             f"任务：{rname}（本次运行 {age_cn}）\n进度：{prog_cn}\n已自动恢复{interval_cn}监控 {gpus_txt}，抢到后将自动续训（{sw_hint}）。",
                             url=sw_url,
                             level="timeSensitive",
-                            sound="anticipate",
+                            sound="shake",
                         )
                     else:
                         notify_macos(
@@ -1158,7 +1158,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                             f"任务：{rname}（本次运行 {age_cn}）\n进度：{prog_cn}\n未开启 auto_resume，已标记 stopped（无 DONE.json）。",
                             url=sw_url,
                             level="timeSensitive",
-                            sound="anticipate",
+                            sound="shake",
                         )
             if not dry_run:
                 managed.pop(sname, None)
@@ -1198,7 +1198,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                     f"任务：{rname}（{gpu_tag}，运行 {age_cn}）\n结果：{format_progress_cn(prog)}\n已验证 DONE.json 并主动停止会话 '{sname}' 释放 GPU。",
                     url=prog["swanlab_url"],
                     level="timeSensitive",
-                    sound="fanfare",
+                    sound="shake",
                 )
         elif kstate == "IDLE" and age_sec >= REAP_GRACE_SEC:
             log_active, log_age = is_local_log_active(local_log_path, local_pid)
@@ -1267,7 +1267,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                         f"已释放空闲会话 '{sname}'（{rname} 连续 {cnt} 次快速变为空闲）。\n进度：{prog_cn}\n请检查日志后执行 dcolab resume。",
                         url=prog["swanlab_url"],
                         level="timeSensitive",
-                        sound="alarm",
+                        sound="shake",
                     )
                 else:
                     next_note = (
@@ -1280,7 +1280,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                         f"任务：{rname}（运行 {age_cn}，无 DONE.json）\n进度：{prog_cn}\n已释放会话 '{sname}'；{next_note}",
                         url=prog["swanlab_url"],
                         level="timeSensitive",
-                        sound="alarm",
+                        sound="shake",
                     )
 
         else:
@@ -1373,7 +1373,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
         short = " ".join(out.splitlines()[-2:])[:160]
         probe_results[gpu] = f"failed(rc={rc}): {short}"
         if any(code in out for code in ("401", "403", "Unauthorized", "Forbidden")):
-            notify_macos("Colab 认证失败", f"探测 {gpu} 时认证失败，请检查 `colab whoami`。", level="timeSensitive", sound="alarm")
+            notify_macos("Colab 认证失败", f"探测 {gpu} 时认证失败，请检查 `colab whoami`。", level="timeSensitive", sound="shake")
             break
 
     st["last_probe"] = {
@@ -1431,7 +1431,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                 f"内核：{launch_info['initial_kernel_state']}（可放心合盖 Mac，点击直达 SwanLab）",
                 url=prog["swanlab_url"],
                 level="timeSensitive",
-                sound="bell",
+                sound="shake",
             )
         else:
             tot_line = f"目标：0 / {total_iters} 步\n" if total_iters > 0 else ""
@@ -1442,13 +1442,13 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                 f"内核：{launch_info['initial_kernel_state']}（可放心合盖 Mac，点击看 SwanLab）",
                 url=prog["swanlab_url"],
                 level="timeSensitive",
-                sound="bell",
+                sound="shake",
             )
         return 0
     except Exception as e:
         log_line(f"[launch] ERROR launching '{next_job['run_name']}' on {allocated_gpu}: {e} -> stopping session to prevent idle burn!")
         run_cmd([colab_bin, "stop", "-s", session_name], timeout=45)
-        notify_macos("Colab 启动失败（已停机）", f"已释放 {allocated_gpu} '{session_name}': {str(e)[:80]}", level="timeSensitive", sound="alarm")
+        notify_macos("Colab 启动失败（已停机）", f"已释放 {allocated_gpu} '{session_name}': {str(e)[:80]}", level="timeSensitive", sound="shake")
         atomic_write_json(QUEUE_FILE, q)
         atomic_write_json(STATE_FILE, st)
         return 1
@@ -1709,7 +1709,7 @@ def cmd_stop(args: argparse.Namespace) -> int:
 def cmd_notify_test(args: argparse.Namespace) -> int:
     title = args.title or "DehazeBench 通知测试"
     body = args.body or f"测试时间 {datetime.datetime.now().strftime('%H:%M:%S')}：Mac 桌面 + Bark 手机推送均已连通。"
-    ok, info = send_bark(title, body, url=SWANLAB_PROJECT_URL, level="timeSensitive", sound="bell")
+    ok, info = send_bark(title, body, url=SWANLAB_PROJECT_URL, level="timeSensitive", sound="shake")
     osa = find_bin("osascript", ["/usr/bin/osascript"])
     if osa:
         safe_t = title.replace("\\", "\\\\").replace('"', '\\"')
