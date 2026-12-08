@@ -551,8 +551,7 @@ def run_online_synth_sanity(
         raise RuntimeError(f"Online synthesis returned identical output across 5 retries (diff={repeat_diff})!")
     if bank_n <= 0:
         raise RuntimeError("Online synthesis airlight_bank is empty!")
-    if sw is not None and saved:
-        sw.log_images("train/synth_sanity", saved, step=0, max_items=4)
+    _ = sw  # synth_sanity strips stay on disk to keep SwanLab focused on core training/val panels.
     return stats
 
 

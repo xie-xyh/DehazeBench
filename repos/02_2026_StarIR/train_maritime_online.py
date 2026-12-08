@@ -90,6 +90,16 @@ def _load_starir_cls():
 
 
 StarIR = _load_starir_cls()
+from swanlab_schema import (
+    PRIMARY_ARM_PRIORITY,
+    UNIFIED_LOG_FREQ,
+    UNIFIED_VAL_FREQ,
+    VIS_VAL_SYN,
+    format_final_eval,
+    format_train_log,
+    format_val_log,
+    select_primary_val,
+)
 from maritime_synth import (
     DEFAULT_020A_PRIORS_JSON,
     DEFAULT_020A_SYNTH_KWARGS,
@@ -489,18 +499,11 @@ class SwanLabTracker:
                         if s <= 0 or s > max_step:
                             continue
                         d = by_step.setdefault(s, {})
-                        for col, key in (
-                            ("loss_total", "train/loss_total"),
-                            ("loss_l1", "train/loss_l1"),
-                            ("loss_fft", "train/loss_fft"),
-                            ("grad_norm", "train/grad_norm"),
-                            ("lr", "train/lr"),
-                            ("sec_per_iter", "train/sec_per_iter"),
-                            ("data_sec", "train/data_sec"),
-                            ("vram_gb", "train/vram_gb"),
-                        ):
-                            if r.get(col) not in (None, ""):
-                                d[key] = float(r[col])
+                        d.update(
+                            format_train_log(
+                                r.get("loss_total"), r.get("lr"), loss_l1=r.get("loss_l1")
+                            )
+                        )
                     except (KeyError, TypeError, ValueError):
                         continue
         if val_csv.is_file():
@@ -511,16 +514,11 @@ class SwanLabTracker:
                         if s <= 0 or s > max_step:
                             continue
                         d = by_step.setdefault(s, {})
-                        for col, key in (
-                            ("psnr_raw", "val/psnr_raw"),
-                            ("ssim_raw", "val/ssim_raw"),
-                            ("psnr_ema", "val/psnr_ema"),
-                            ("ssim_ema", "val/ssim_ema"),
-                            ("best_psnr", "val/best_psnr"),
-                            ("best_ssim", "val/best_ssim"),
-                        ):
-                            if r.get(col) not in (None, ""):
-                                d[key] = float(r[col])
+                        cp, cs = select_primary_val(
+                            r.get("psnr_raw"), r.get("ssim_raw"),
+                            r.get("psnr_ema"), r.get("ssim_ema"),
+                        )
+                        d.update(format_val_log(cp, cs, r.get("best_psnr"), r.get("best_ssim")))
                     except (KeyError, TypeError, ValueError):
                         continue
         if not by_step:
@@ -942,8 +940,6 @@ def run_online_synth_sanity(
         )
     if bank_n <= 0:
         raise RuntimeError("Online synthesis sanity failed: real_haze_priors airlight_bank is empty!")
-    if sw is not None and saved_paths:
-        sw.log_images("train/synth_sanity", saved_paths, step=0, max_items=4)
     return stats
 
 
@@ -1420,19 +1416,7 @@ def run_train(
                 tb_writer.add_scalar("train/grad_norm", avg_gn, step)
                 tb_writer.add_scalar("train/lr", lr, step)
             if sw is not None:
-                sw.log(
-                    {
-                        "train/loss_total": avg_tot,
-                        "train/loss_l1": avg_l1,
-                        "train/loss_fft": avg_fft,
-                        "train/grad_norm": avg_gn,
-                        "train/lr": lr,
-                        "train/sec_per_iter": sec_per_step,
-                        "train/data_sec": data_per_step,
-                        "train/vram_gb": mem_gb,
-                    },
-                    step=step,
-                )
+                sw.log(format_train_log(avg_tot, lr, loss_l1=avg_l1), step=step)
             t_window = time.perf_counter()
             data_time_sum = 0.0
             tot_sum = 0.0
@@ -1545,21 +1529,9 @@ def run_train(
             curve_path = train_dir / "curves.png"
             plot_curves(loss_csv, val_csv, curve_path)
             if sw is not None:
-                sw.log(
-                    {
-                        "val/psnr_raw": psnr_raw,
-                        "val/ssim_raw": ssim_raw,
-                        "val/psnr_ema": psnr_ema,
-                        "val/ssim_ema": ssim_ema,
-                        "val/best_psnr": best_psnr,
-                        "val/best_ssim": best_ssim,
-                    },
-                    step=step,
-                )
+                sw.log(format_val_log(cand_psnr, cand_ssim, best_psnr, best_ssim), step=step)
                 if args.save_val_samples and step_vis_dir.is_dir():
-                    sw.log_images("val/samples", sorted(step_vis_dir.glob("*.png")), step=step, max_items=4)
-                if curve_path.is_file():
-                    sw.log_images("val/curves", [curve_path], step=step, max_items=1)
+                    sw.log_images(VIS_VAL_SYN, sorted(step_vis_dir.glob("*.png")), step=step, max_items=4)
 
             # Reset timing window so validation time does not inflate the next training s/it estimate
             t_window = time.perf_counter()
@@ -1697,18 +1669,12 @@ def run_final_eval(
 
     if sw is not None:
         eval_step = int(args.total_iters) + 1
-        flat_metrics: Dict[str, object] = {}
-        for arm_name, arm_dict in summary.get("arms", {}).items():
-            if not isinstance(arm_dict, dict):
-                continue
-            for sp_name, sp_dict in arm_dict.items():
-                if not isinstance(sp_dict, dict):
-                    continue
-                for mk, mv in sp_dict.items():
-                    if isinstance(mv, (int, float)) and mk != "n":
-                        flat_metrics[f"final_eval/{arm_name}/{sp_name}_{mk}"] = float(mv)
+        chosen_arm, flat_metrics = format_final_eval(
+            summary, preferred_arms=PRIMARY_ARM_PRIORITY["02_2026_StarIR"]
+        )
         if flat_metrics:
             sw.log(flat_metrics, step=eval_step)
+            logger.info(f"[SwanLab] Logged {len(flat_metrics)} final/* metrics for primary arm '{chosen_arm}'.")
     return summary
 
 
@@ -1828,8 +1794,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--amp_dtype", choices=["bf16", "fp16", "fp32"], default="bf16")
 
     # Logging & Validation
-    ap.add_argument("--log_freq", type=int, default=100)
-    ap.add_argument("--val_freq", type=int, default=2500)
+    ap.add_argument("--log_freq", type=int, default=UNIFIED_LOG_FREQ)
+    ap.add_argument("--val_freq", type=int, default=UNIFIED_VAL_FREQ)
     ap.add_argument("--save_freq", type=int, default=1000)
     ap.add_argument("--val_meta", type=str, default="meta_info_val_fast200.txt")
     ap.add_argument("--val_max_samples", type=int, default=None)

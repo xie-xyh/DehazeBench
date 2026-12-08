@@ -86,6 +86,17 @@ from maritime_synth import (
     PairedMaritimeEvalDataset,
     UnpairedRealHazyDataset,
 )
+from swanlab_schema import (
+    PRIMARY_ARM_PRIORITY,
+    UNIFIED_LOG_FREQ,
+    UNIFIED_VAL_FREQ,
+    VIS_VAL_REAL,
+    VIS_VAL_SYN,
+    format_final_eval,
+    format_train_log,
+    format_val_log,
+    select_primary_val,
+)
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 VGG_LAYERS = ("relu1_1", "relu2_1", "relu3_1", "relu4_1", "relu5_1")
@@ -328,52 +339,63 @@ class SwanLabTracker:
             return
         self.log({key: imgs if len(imgs) > 1 else imgs[0]}, step=step)
 
-    def backfill_all(self, out_dir: Path, c2h_offset: int, c2c_offset: int, h2c_offset: int) -> None:
+    def backfill_all(self, out_dir: Path, c2h_offset: int = 0, c2c_offset: int = 0, h2c_offset: int = 0) -> None:
+        """Backfill Stage-3 H2C (actual dehazing) CSV history at native step 1..h2c_iters.
+
+        Auxiliary stages (Stage-1 C2H GAN & Stage-2 C2C clear-identity recon) stay in local
+        CSVs/TensorBoard only so the cross-model SwanLab y-axis remains comparable.
+        """
+        _ = (c2h_offset, c2c_offset, h2c_offset)
         if not self.enabled or self.resumed_existing:
             return
         by_step: Dict[int, Dict[str, float]] = {}
 
-        def _ingest(csv_path: Path, offset: int, col_map: Dict[str, str]) -> None:
-            if not csv_path.is_file():
-                return
-            with open(csv_path, "r", newline="", encoding="utf-8") as f:
+        loss_csv = out_dir / "stage3_h2c" / "loss_h2c.csv"
+        if loss_csv.is_file():
+            with open(loss_csv, "r", newline="", encoding="utf-8") as f:
                 for r in csv.DictReader(f):
                     try:
-                        s = offset + int(float(r["step"]))
-                        d = by_step.setdefault(s, {})
-                        for col, key in col_map.items():
-                            if r.get(col) not in (None, ""):
-                                d[key] = float(r[col])
+                        s = int(float(r["step"]))
+                        if s <= 0:
+                            continue
+                        raw_l1 = float(r["loss_l1"]) / 10.0 if r.get("loss_l1") not in (None, "") else None
+                        by_step.setdefault(s, {}).update(
+                            format_train_log(r.get("loss"), r.get("lr"), loss_l1=raw_l1)
+                        )
                     except (KeyError, TypeError, ValueError):
                         continue
 
-        _ingest(out_dir / "stage1_c2h" / "loss_c2h.csv", c2h_offset, {
-            "loss_g": "c2h/loss_g", "loss_dp": "c2h/loss_dp", "loss_df": "c2h/loss_df",
-            "loss_c": "c2h/loss_c", "loss_s": "c2h/loss_s", "loss_id_p": "c2h/loss_id_p",
-            "loss_id_pha": "c2h/loss_id_pha", "lr": "c2h/lr",
-        })
-        _ingest(out_dir / "stage2_c2c" / "loss_c2c.csv", c2c_offset, {
-            "loss": "c2c/loss", "loss_l1": "c2c/loss_l1", "loss_per": "c2c/loss_per", "lr": "c2c/lr",
-        })
-        _ingest(out_dir / "stage2_c2c" / "val_c2c.csv", c2c_offset, {
-            "psnr": "c2c_val/psnr", "ssim": "c2c_val/ssim",
-        })
-        _ingest(out_dir / "stage3_h2c" / "loss_h2c.csv", h2c_offset, {
-            "loss": "h2c/loss", "loss_l1": "h2c/loss_l1", "loss_self_per": "h2c/loss_self_per",
-            "loss_per": "h2c/loss_per", "loss_cl": "h2c/loss_cl", "lr": "h2c/lr",
-        })
-        _ingest(out_dir / "stage3_h2c" / "val_h2c.csv", h2c_offset, {
-            "syn_psnr_raw": "h2c_val/syn_psnr_raw", "syn_ssim_raw": "h2c_val/syn_ssim_raw",
-            "syn_psnr_ema": "h2c_val/syn_psnr_ema", "syn_ssim_ema": "h2c_val/syn_ssim_ema",
-            "best_psnr": "h2c_val/best_psnr", "real_dl1": "h2c_val/real_dl1",
-            "real_delta_sky_br": "h2c_val/real_delta_sky_br",
-        })
+        val_csv = out_dir / "stage3_h2c" / "val_h2c.csv"
+        if val_csv.is_file():
+            with open(val_csv, "r", newline="", encoding="utf-8") as f:
+                for r in csv.DictReader(f):
+                    try:
+                        s = int(float(r["step"]))
+                        if s <= 0:
+                            continue
+                        cp, cs = select_primary_val(
+                            r.get("syn_psnr_raw"), r.get("syn_ssim_raw"),
+                            r.get("syn_psnr_ema"), r.get("syn_ssim_ema"),
+                        )
+                        by_step.setdefault(s, {}).update(
+                            format_val_log(
+                                cp,
+                                cs,
+                                best_psnr=r.get("best_psnr"),
+                                best_ssim=r.get("best_ssim"),
+                                real_dl1=r.get("real_dl1"),
+                                real_delta_sky_br=r.get("real_delta_sky_br"),
+                            )
+                        )
+                    except (KeyError, TypeError, ValueError):
+                        continue
+
         if not by_step:
             return
         steps_sorted = sorted(by_step.keys())
         for s in steps_sorted:
             self.log(by_step[s], step=s)
-        self.logger.info(f"[SwanLab] Backfilled {len(steps_sorted)} step(s) ({steps_sorted[0]}..{steps_sorted[-1]}) from CSV.")
+        self.logger.info(f"[SwanLab] Backfilled {len(steps_sorted)} Stage-3 H2C step(s) ({steps_sorted[0]}..{steps_sorted[-1]}) from CSV.")
 
     def finish(self, state: str = "success", error: Optional[str] = None) -> None:
         if not self.enabled or self._swanlab is None:
@@ -1128,10 +1150,7 @@ def run_stage1_c2h(
                 for k, v in avg.items():
                     tb_writer.add_scalar(f"c2h/{k}", v, step)
                 tb_writer.add_scalar("c2h/lr", lr, step)
-            if sw is not None:
-                sw.log({f"c2h/{k}": v for k, v in avg.items()} | {
-                    "c2h/lr": lr, "c2h/sec_per_iter": s_it, "c2h/vram_gb": vram,
-                }, step=step)
+            # Stage-1 C2H auxiliary GAN metrics kept in local CSV/TB only (keeps SwanLab dehazing y-axis clean).
             t_win = time.perf_counter()
             acc = {k: 0.0 for k in acc}
             data_sum, cnt = 0.0, 0
@@ -1154,10 +1173,6 @@ def run_stage1_c2h(
                 saved.append(op)
             curve_p = s1_dir / "curves_c2h.png"
             plot_c2h_curves(loss_csv, curve_p)
-            if sw is not None:
-                sw.log_images("c2h/samples", saved, step=step, max_items=4)
-                if curve_p.is_file():
-                    sw.log_images("c2h/curves", [curve_p], step=step, max_items=1)
             t_win = time.perf_counter()
 
         if step % args.save_freq == 0 or step == args.c2h_iters:
@@ -1415,13 +1430,11 @@ def run_stage2_c2c(
                 "step": step, "loss": round(at, 6), "loss_l1": round(al1, 6), "loss_per": round(ap, 6),
                 "lr": f"{lr:.6e}", "sec_per_iter": round(s_it, 4), "data_sec": round(d_it, 4), "vram_gb": round(vram, 2),
             }, l_fields)
-            g_step = step_offset + step
             if tb_writer is not None:
                 tb_writer.add_scalar("c2c/loss", at, step)
                 tb_writer.add_scalar("c2c/loss_l1", al1, step)
                 tb_writer.add_scalar("c2c/loss_per", ap, step)
-            if sw is not None:
-                sw.log({"c2c/loss": at, "c2c/loss_l1": al1, "c2c/loss_per": ap, "c2c/lr": lr, "c2c/sec_per_iter": s_it, "c2c/vram_gb": vram}, step=g_step)
+            # Stage-2 C2C clear-identity recon kept in local CSV/TB only (43+ dB distorts dehazing y-axis).
             t_win = time.perf_counter()
             s_tot = s_l1 = s_per = d_sum = 0.0
             cnt = 0
@@ -1463,15 +1476,9 @@ def run_stage2_c2c(
             }, v_fields)
             curve_p = s2_dir / "curves_c2c.png"
             plot_c2c_curves(loss_csv, val_csv, curve_p)
-            g_step = step_offset + step
             if tb_writer is not None:
                 tb_writer.add_scalar("c2c_val/psnr", mp, step)
                 tb_writer.add_scalar("c2c_val/ssim", ms, step)
-            if sw is not None:
-                sw.log({"c2c_val/psnr": mp, "c2c_val/ssim": ms, "c2c_val/best_psnr": best_psnr}, step=g_step)
-                sw.log_images("c2c/val_samples", saved, step=g_step, max_items=4)
-                if curve_p.is_file():
-                    sw.log_images("c2c/curves", [curve_p], step=g_step, max_items=1)
             t_win = time.perf_counter()
 
         if step % args.save_freq == 0 or step == args.c2c_iters:
@@ -1755,8 +1762,6 @@ def run_stage3_h2c(
         s_info = {"haze_source": args.haze_source, "mean_dl1": round(float(np.mean(dl1s)), 5), "n": len(dl1s)}
         sanity_json.write_text(json.dumps(s_info, indent=2), encoding="utf-8")
         logger.info(f"[Stage3:H2C][SynthSanity] {s_info} (saved {len(s_paths)} PNGs)")
-        if sw is not None:
-            sw.log_images("h2c/synth_sanity", s_paths, step=step_offset, max_items=4)
 
     decay_start = args.h2c_iters // 4  # official configs_trainH2C.py: decay_epoch=50 / num_epoch=200
     l_fields = ["step", "loss", "loss_l1", "loss_self_per", "loss_per", "loss_cl", "lr", "sec_per_iter", "data_sec", "vram_gb"]
@@ -1864,7 +1869,6 @@ def run_stage3_h2c(
                 "loss_self_per": round(asp, 5), "loss_per": round(ap, 5), "loss_cl": round(acl, 5),
                 "lr": f"{lr:.6e}", "sec_per_iter": round(s_it, 4), "data_sec": round(d_it, 4), "vram_gb": round(vram, 2),
             }, l_fields)
-            g_step = step_offset + step
             if tb_writer is not None:
                 tb_writer.add_scalar("h2c/loss", at, step)
                 tb_writer.add_scalar("h2c/loss_l1", al1, step)
@@ -1872,11 +1876,8 @@ def run_stage3_h2c(
                 tb_writer.add_scalar("h2c/loss_per", ap, step)
                 tb_writer.add_scalar("h2c/loss_cl", acl, step)
             if sw is not None:
-                sw.log({
-                    "h2c/loss": at, "h2c/loss_l1": al1, "h2c/loss_self_per": asp,
-                    "h2c/loss_per": ap, "h2c/loss_cl": acl, "h2c/lr": lr,
-                    "h2c/sec_per_iter": s_it, "h2c/data_sec": d_it, "h2c/vram_gb": vram,
-                }, step=g_step)
+                # Divide al1 by 10.0 so train/loss_l1 matches unweighted pixel L1 in [0, 1].
+                sw.log(format_train_log(at, lr, loss_l1=al1 / 10.0), step=step)
             t_win = time.perf_counter()
             s_tot = s_l1 = s_sp = s_per = s_cl = d_sum = 0.0
             cnt = 0
@@ -1923,24 +1924,22 @@ def run_stage3_h2c(
             }, v_fields)
             curve_p = s3_dir / "curves_h2c.png"
             plot_h2c_curves(loss_csv, val_csv, curve_p)
-            g_step = step_offset + step
             if tb_writer is not None:
                 tb_writer.add_scalar("h2c_val/syn_psnr_raw", pr, step)
                 tb_writer.add_scalar("h2c_val/syn_psnr_ema", pe, step)
                 tb_writer.add_scalar("h2c_val/real_dl1", rdl1, step)
                 tb_writer.add_scalar("h2c_val/real_delta_sky_br", rsky, step)
             if sw is not None:
-                sw.log({
-                    "h2c_val/syn_psnr_raw": pr, "h2c_val/syn_ssim_raw": sr,
-                    "h2c_val/syn_psnr_ema": pe, "h2c_val/syn_ssim_ema": se,
-                    "h2c_val/best_psnr": best_psnr, "h2c_val/best_ssim": best_ssim,
-                    "h2c_val/real_dl1": rdl1, "h2c_val/real_delta_sky_br": rsky,
-                }, step=g_step)
+                sw.log(
+                    format_val_log(
+                        cand_p, cand_s, best_psnr, best_ssim,
+                        real_dl1=rdl1, real_delta_sky_br=rsky,
+                    ),
+                    step=step,
+                )
                 if args.save_val_samples:
-                    sw.log_images("h2c/val_syn_samples", sorted(syn_sdir.glob("*.png")), step=g_step, max_items=4)
-                    sw.log_images("h2c/val_real_samples", sorted(real_sdir.glob("*.png")), step=g_step, max_items=4)
-                if curve_p.is_file():
-                    sw.log_images("h2c/curves", [curve_p], step=g_step, max_items=1)
+                    sw.log_images(VIS_VAL_SYN, sorted(syn_sdir.glob("*.png")), step=step, max_items=4)
+                    sw.log_images(VIS_VAL_REAL, sorted(real_sdir.glob("*.png")), step=step, max_items=4)
             t_win = time.perf_counter()
 
         if step % args.save_freq == 0 or step == args.h2c_iters:
@@ -2053,14 +2052,12 @@ def run_final_eval(
     logger.info(f"[Eval] Summary written -> {sum_path}")
 
     if sw is not None:
-        flat: Dict[str, object] = {}
-        for an, ad in summary["arms"].items():  # type: ignore[union-attr]
-            for sn, sd in ad.items():
-                for mk, mv in sd.items():
-                    if isinstance(mv, (int, float)) and mk != "n":
-                        flat[f"final_eval/{an}/{sn}_{mk}"] = float(mv)
+        chosen_arm, flat = format_final_eval(
+            summary, preferred_arms=PRIMARY_ARM_PRIORITY["03_2026_MDST-Dehaze"]
+        )
         if flat:
             sw.log(flat, step=eval_step)
+            logger.info(f"[SwanLab] Logged {len(flat)} final/* metrics for primary arm '{chosen_arm}'.")
     return summary
 
 
@@ -2084,7 +2081,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--resize_short_min", type=int, default=288)
     ap.add_argument("--resize_short_max", type=int, default=512)
     ap.add_argument("--grad_clip", type=float, default=5.0)
-    ap.add_argument("--log_freq", type=int, default=100)
+    ap.add_argument("--log_freq", type=int, default=UNIFIED_LOG_FREQ)
     ap.add_argument("--save_freq", type=int, default=2000)
 
     # Stage 1: C2H
@@ -2099,7 +2096,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--c2c_iters", type=int, default=10000)
     ap.add_argument("--c2c_batch_size", type=int, default=16)
     ap.add_argument("--c2c_lr", type=float, default=1e-4)
-    ap.add_argument("--c2c_val_freq", type=int, default=2000)
+    ap.add_argument("--c2c_val_freq", type=int, default=UNIFIED_VAL_FREQ)
 
     # Stage 3: H2C
     ap.add_argument("--h2c_iters", type=int, default=40000)
@@ -2108,7 +2105,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--h2c_lr", type=float, default=1e-4)
     ap.add_argument("--cl_lambda", type=float, default=0.25)
     ap.add_argument("--ema_decay", type=float, default=0.999)
-    ap.add_argument("--h2c_val_freq", type=int, default=2000)
+    ap.add_argument("--h2c_val_freq", type=int, default=UNIFIED_VAL_FREQ)
     ap.add_argument("--val_meta", type=str, default="meta_info_val_fast200.txt")
     ap.add_argument("--val_max_samples", type=int, default=None)
     ap.add_argument("--save_val_samples", action="store_true", default=True)
@@ -2170,9 +2167,9 @@ def main() -> None:
     (out_dir / "run_config.json").write_text(json.dumps(run_cfg, indent=2, ensure_ascii=False), encoding="utf-8")
 
     c2h_off = 0
-    c2c_off = args.c2h_iters if args.haze_source in ("c2h", "hybrid") else 0
-    h2c_off = c2c_off + args.c2c_iters
-    eval_step = h2c_off + args.h2c_iters + 1
+    c2c_off = 0
+    h2c_off = 0
+    eval_step = int(args.h2c_iters) + 1
 
     sw = SwanLabTracker(args, out_dir, run_cfg, logger)
     if args.resume != "none" and args.swanlab_backfill_csv:

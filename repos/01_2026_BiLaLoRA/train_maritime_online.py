@@ -71,6 +71,17 @@ from maritime_synth import (
     UnpairedRealHazyDataset,
 )
 from metric import ssim as calc_ssim_torch
+from swanlab_schema import (
+    PRIMARY_ARM_PRIORITY,
+    UNIFIED_LOG_FREQ,
+    UNIFIED_VAL_FREQ,
+    VIS_VAL_REAL,
+    VIS_VAL_SYN,
+    format_final_eval,
+    format_train_log,
+    format_val_log,
+    select_primary_val,
+)
 
 LORA_SEARCH_SPACE = [
     "down_level1_block1", "down_level1_block2", "down_level1_block3", "down_level1_block4",
@@ -249,14 +260,7 @@ class SwanLabTracker:
                         if s <= 0 or s > max_step:
                             continue
                         d = by_step.setdefault(s, {})
-                        d["stage1/loss_l1"] = float(r["loss_l1"])
-                        d["stage1/lr"] = float(r["lr"])
-                        if r.get("sec_per_iter"):
-                            d["stage1/sec_per_iter"] = float(r["sec_per_iter"])
-                        if r.get("data_sec"):
-                            d["stage1/data_sec"] = float(r["data_sec"])
-                        if r.get("vram_gb"):
-                            d["stage1/vram_gb"] = float(r["vram_gb"])
+                        d.update(format_train_log(r["loss_l1"], r["lr"], loss_l1=r["loss_l1"]))
                     except (KeyError, TypeError, ValueError):
                         continue
         if val_csv.is_file():
@@ -267,12 +271,11 @@ class SwanLabTracker:
                         if s <= 0 or s > max_step:
                             continue
                         d = by_step.setdefault(s, {})
-                        d["stage1_val/psnr_raw"] = float(r["psnr_raw"])
-                        d["stage1_val/ssim_raw"] = float(r["ssim_raw"])
-                        d["stage1_val/psnr_ema"] = float(r["psnr_ema"])
-                        d["stage1_val/ssim_ema"] = float(r["ssim_ema"])
-                        d["stage1_val/best_psnr"] = float(r["best_psnr"])
-                        d["stage1_val/best_ssim"] = float(r["best_ssim"])
+                        cp, cs = select_primary_val(
+                            r.get("psnr_raw"), r.get("ssim_raw"),
+                            r.get("psnr_ema"), r.get("ssim_ema"),
+                        )
+                        d.update(format_val_log(cp, cs, r.get("best_psnr"), r.get("best_ssim")))
                     except (KeyError, TypeError, ValueError):
                         continue
         if not by_step:
@@ -1153,16 +1156,7 @@ def run_stage1_base(
                 tb_writer.add_scalar("stage1/loss_l1", avg_loss, step)
                 tb_writer.add_scalar("stage1/lr", lr, step)
             if sw is not None:
-                sw.log(
-                    {
-                        "stage1/loss_l1": avg_loss,
-                        "stage1/lr": lr,
-                        "stage1/sec_per_iter": sec_per_step,
-                        "stage1/data_sec": data_per_step,
-                        "stage1/vram_gb": mem_gb,
-                    },
-                    step=step,
-                )
+                sw.log(format_train_log(avg_loss, lr, loss_l1=avg_loss), step=step)
             t_window = time.perf_counter()
             data_time_sum = 0.0
             loss_sum = 0.0
@@ -1247,22 +1241,10 @@ def run_stage1_base(
             curve_path = s1_dir / "curves_stage1.png"
             plot_curves_stage1(loss_csv, val_csv, curve_path)
             if sw is not None:
-                sw.log(
-                    {
-                        "stage1_val/psnr_raw": psnr_raw,
-                        "stage1_val/ssim_raw": ssim_raw,
-                        "stage1_val/psnr_ema": psnr_ema,
-                        "stage1_val/ssim_ema": ssim_ema,
-                        "stage1_val/best_psnr": best_psnr,
-                        "stage1_val/best_ssim": best_ssim,
-                    },
-                    step=step,
-                )
+                sw.log(format_val_log(cand_psnr, cand_ssim, best_psnr, best_ssim), step=step)
                 step_vis_dir = sample_dir / f"step_{step:06d}"
                 if step_vis_dir.is_dir():
-                    sw.log_images("stage1_val/samples", sorted(step_vis_dir.glob("*.png")), step=step, max_items=4)
-                if curve_path.is_file():
-                    sw.log_images("stage1_val/curves", [curve_path], step=step, max_items=1)
+                    sw.log_images(VIS_VAL_SYN, sorted(step_vis_dir.glob("*.png")), step=step, max_items=4)
 
     atomic_torch_save(ema_model.state_dict(), final_ema_path)
     if tb_writer is not None:
@@ -1614,27 +1596,20 @@ def run_stage2_lora(
         plot_curves_stage2(val_csv, s2_curve)
         if sw is not None:
             s2_step = int(args.stage1_iters) + int(epoch)
-            s2_payload: Dict[str, object] = {
-                "stage2/epoch": epoch,
-                "stage2/clip_loss": avg_loss,
-                "stage2/lr": lr,
-                "stage2/syn_val_psnr": syn_psnr,
-                "stage2/syn_val_ssim": syn_ssim,
-            }
-            if "clip_dir_loss" in real_stats:
-                s2_payload["stage2/real_val_clip_loss"] = float(real_stats["clip_dir_loss"])
-            if "mean_dl1" in real_stats:
-                s2_payload["stage2/real_val_dl1"] = float(real_stats["mean_dl1"])
-            if "delta_sky_br" in real_stats:
-                s2_payload["stage2/real_val_delta_sky_br"] = float(real_stats["delta_sky_br"])
-            for gname, gval in gates.items():
-                s2_payload[f"stage2_gates/{gname}"] = float(gval["gate"])
+            s2_payload: Dict[str, object] = {}
+            s2_payload.update(format_train_log(avg_loss, lr))
+            s2_payload.update(
+                format_val_log(
+                    syn_psnr,
+                    syn_ssim,
+                    real_dl1=real_stats.get("mean_dl1"),
+                    real_delta_sky_br=real_stats.get("delta_sky_br"),
+                )
+            )
             sw.log(s2_payload, step=s2_step)
             ep_vis_dir = sample_dir / f"epoch_{epoch:03d}"
             if save_vis and ep_vis_dir.is_dir():
-                sw.log_images("stage2/samples", sorted(ep_vis_dir.glob("*.png")), step=s2_step, max_items=4)
-            if s2_curve.is_file():
-                sw.log_images("stage2/curves", [s2_curve], step=s2_step, max_items=1)
+                sw.log_images(VIS_VAL_REAL, sorted(ep_vis_dir.glob("*.png")), step=s2_step, max_items=4)
 
     atomic_torch_save(ckpt_payload, final_lora_path)
     logger.info(f"[Stage2] Finished! Best={best_lora_path}, Final={final_lora_path}")
@@ -1737,18 +1712,12 @@ def run_final_eval(
     logger.info(f"[Eval] Summary written -> {sum_path}")
     if sw is not None:
         eval_step = int(args.stage1_iters) + int(args.lora_epochs) + 1
-        flat_metrics: Dict[str, object] = {}
-        for arm_name, arm_dict in summary.get("arms", {}).items():
-            if not isinstance(arm_dict, dict):
-                continue
-            for sp_name, sp_dict in arm_dict.items():
-                if not isinstance(sp_dict, dict):
-                    continue
-                for mk, mv in sp_dict.items():
-                    if isinstance(mv, (int, float)) and mk != "n":
-                        flat_metrics[f"final_eval/{arm_name}/{sp_name}_{mk}"] = float(mv)
+        chosen_arm, flat_metrics = format_final_eval(
+            summary, preferred_arms=PRIMARY_ARM_PRIORITY["01_2026_BiLaLoRA"]
+        )
         if flat_metrics:
             sw.log(flat_metrics, step=eval_step)
+            logger.info(f"[SwanLab] Logged {len(flat_metrics)} final/* metrics for primary arm '{chosen_arm}'.")
     return summary
 
 
@@ -1786,8 +1755,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--ema_decay", type=float, default=0.999)
     ap.add_argument("--amp_dtype", choices=["bf16", "fp16", "fp32"], default="bf16")
     ap.add_argument("--init_base_train_ckpt", type=str, default="")
-    ap.add_argument("--log_freq", type=int, default=100)
-    ap.add_argument("--val_freq", type=int, default=2500)
+    ap.add_argument("--log_freq", type=int, default=UNIFIED_LOG_FREQ)
+    ap.add_argument("--val_freq", type=int, default=UNIFIED_VAL_FREQ)
     ap.add_argument("--save_freq", type=int, default=1000)
     ap.add_argument("--val_meta", type=str, default="meta_info_val_fast200.txt")
     ap.add_argument("--val_max_samples", type=int, default=None)

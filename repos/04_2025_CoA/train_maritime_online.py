@@ -77,6 +77,16 @@ from loss.SSIM import SSIM as OfficialSSIM
 from model.Student import Student
 from model.Student_x import Student_x
 from model.Teacher import Teacher
+from swanlab_schema import (
+    PRIMARY_ARM_PRIORITY,
+    UNIFIED_LOG_FREQ,
+    UNIFIED_VAL_FREQ,
+    VIS_VAL_REAL,
+    VIS_VAL_SYN,
+    format_final_eval,
+    format_train_log,
+    format_val_log,
+)
 from maritime_synth import (
     CLIP_MEAN,
     CLIP_STD,
@@ -645,8 +655,7 @@ def run_synth_sanity(train_ds: OnlineMaritimeHazePairDataset, s_dir: Path, logge
     }
     sanity_json.write_text(json.dumps(info, indent=2), encoding="utf-8")
     logger.info(f"[SynthSanity] {info}")
-    if sw is not None:
-        sw.log_images("train/synth_sanity", saved, step=0, max_items=4)
+    _ = sw  # Keep synth_sanity PNGs on disk only.
 
 
 def plot_stage_curves(loss_csv: Path, val_csv: Path, out_png: Path, title: str, has_ema: bool = True) -> None:
@@ -996,8 +1005,7 @@ def run_stage1_teacher(
                 "data_sec": round(d_it, 4), "vram_gb": round(vram, 2),
             }, l_fields)
             if sw is not None:
-                sw.log({"teacher/loss": at, "teacher/l1": al, "teacher/ssim": ass, "teacher/cr": ac,
-                        "teacher/lr": lr, "teacher/sec_per_iter": s_it}, step=step)
+                sw.log(format_train_log(at, lr, loss_l1=al), step=step)
             t_win = time.perf_counter()
             st = sl = ss = sc = ds_sum = 0.0; cnt = 0
 
@@ -1025,11 +1033,8 @@ def run_stage1_teacher(
             cp_png = s1 / "curves_teacher.png"
             plot_stage_curves(loss_csv, val_csv, cp_png, "CoA Stage 1 Teacher")
             if sw is not None:
-                sw.log({"teacher_val/psnr_raw": pr, "teacher_val/psnr_ema": pe,
-                        "teacher_val/ssim_ema": se, "teacher_val/best_psnr": best_psnr}, step=step)
-                sw.log_images("teacher/samples", sorted(sdir.glob("*.png")), step=step, max_items=4)
-                if cp_png.is_file():
-                    sw.log_images("teacher/curves", [cp_png], step=step, max_items=1)
+                sw.log(format_val_log(cp, cs, best_psnr, best_ssim), step=step)
+                sw.log_images(VIS_VAL_SYN, sorted(sdir.glob("*.png")), step=step, max_items=4)
             t_win = time.perf_counter()
 
         if step % args.save_freq == 0 or step == args.teacher_iters:
@@ -1197,8 +1202,7 @@ def run_stage2_kd(
                 "sec_per_iter": round(s_it, 4), "data_sec": round(d_it, 4), "vram_gb": round(vram, 2),
             }, l_fields)
             if sw is not None:
-                sw.log({"kd/loss": at, "kd/fa": afa, "kd/l1": al, "kd/ssim": ass, "kd/cr": ac,
-                        "kd/lr": lr, "kd/sec_per_iter": s_it}, step=step_offset + step)
+                sw.log(format_train_log(at, lr, loss_l1=al), step=step_offset + step)
             t_win = time.perf_counter()
             st = sfa = sl = ss = sc = ds_sum = 0.0; cnt = 0
 
@@ -1226,11 +1230,8 @@ def run_stage2_kd(
             cp_png = s2 / "curves_kd.png"
             plot_stage_curves(loss_csv, val_csv, cp_png, "CoA Stage 2 KD Student")
             if sw is not None:
-                sw.log({"kd_val/psnr_raw": pr, "kd_val/psnr_ema": pe,
-                        "kd_val/ssim_ema": se, "kd_val/best_psnr": best_psnr}, step=step_offset + step)
-                sw.log_images("kd/samples", sorted(sdir.glob("*.png")), step=step_offset + step, max_items=4)
-                if cp_png.is_file():
-                    sw.log_images("kd/curves", [cp_png], step=step_offset + step, max_items=1)
+                sw.log(format_val_log(cp, cs, best_psnr, best_ssim), step=step_offset + step)
+                sw.log_images(VIS_VAL_SYN, sorted(sdir.glob("*.png")), step=step_offset + step, max_items=4)
             t_win = time.perf_counter()
 
         if step % args.save_freq == 0 or step == args.kd_iters:
@@ -1529,7 +1530,8 @@ def run_stage3_ema(
                 "lr": f"{lr:.6e}", "sec_per_iter": round(s_it, 4), "vram_gb": round(vram, 2),
             }, l_fields)
             if sw is not None:
-                sw.log({"ema/loss": at, "ema/l1_r": al, "ema/clip": ac, "ema/lr": lr}, step=step_offset + step)
+                # Stage-3 EMA is unpaired real adaptation (l1_r is teacher consistency, not GT L1).
+                sw.log(format_train_log(at, lr), step=step_offset + step)
             t_win = time.perf_counter(); st = sl = sc = 0.0; cnt = 0
 
         if step % args.ema_val_freq == 0 or step == args.ema_iters:
@@ -1562,12 +1564,16 @@ def run_stage3_ema(
                 "best_psnr": round(best_psnr, 4), "best_clip": round(best_clip, 5),
             }, v_fields)
             if sw is not None:
-                sw.log({
-                    "ema_val/syn_psnr": psnr_v, "ema_val/syn_ssim": ssim_v,
-                    "ema_val/real_clip": rclip, "ema_val/real_dl1": rstats.get("mean_dl1", 0.0),
-                    "ema_val/real_delta_sky_br": rstats.get("delta_sky_br", 0.0),
-                }, step=step_offset + step)
-                sw.log_images("ema/real_samples", sorted(rdir.glob("*.png")), step=step_offset + step, max_items=4)
+                sw.log(
+                    format_val_log(
+                        psnr_v,
+                        ssim_v,
+                        real_dl1=rstats.get("mean_dl1"),
+                        real_delta_sky_br=rstats.get("delta_sky_br"),
+                    ),
+                    step=step_offset + step,
+                )
+                sw.log_images(VIS_VAL_REAL, sorted(rdir.glob("*.png")), step=step_offset + step, max_items=4)
             atomic_torch_save({
                 "step": step, "student": clean_state_dict(student.state_dict()),
                 "teacher_ema": clean_state_dict(teacher_ema.state_dict()), "opt": opt.state_dict(),
@@ -1683,14 +1689,12 @@ def run_final_eval(
     sp.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     logger.info(f"[Eval] Summary written -> {sp}")
     if sw is not None:
-        flat: Dict[str, object] = {}
-        for an, ad in summary["arms"].items():  # type: ignore[union-attr]
-            for sn, sd in ad.items():
-                for mk, mv in sd.items():
-                    if isinstance(mv, (int, float)) and mk != "n":
-                        flat[f"final_eval/{an}/{sn}_{mk}"] = float(mv)
+        chosen_arm, flat = format_final_eval(
+            summary, preferred_arms=PRIMARY_ARM_PRIORITY["04_2025_CoA"]
+        )
         if flat:
             sw.log(flat, step=eval_step)
+            logger.info(f"[SwanLab] Logged {len(flat)} final/* metrics for primary arm '{chosen_arm}'.")
     return summary
 
 
@@ -1719,8 +1723,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--end_lr", type=float, default=1e-6)
     ap.add_argument("--grad_clip", type=float, default=1.0)
     ap.add_argument("--ema_decay", type=float, default=0.999)
-    ap.add_argument("--log_freq", type=int, default=200)
-    ap.add_argument("--val_freq", type=int, default=5000)
+    ap.add_argument("--log_freq", type=int, default=UNIFIED_LOG_FREQ)
+    ap.add_argument("--val_freq", type=int, default=UNIFIED_VAL_FREQ)
     ap.add_argument("--save_freq", type=int, default=5000)
     ap.add_argument("--val_meta", type=str, default="meta_info_val_fast200.txt")
     ap.add_argument("--val_max_samples", type=int, default=None)
@@ -1749,7 +1753,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--ema_end_lr", type=float, default=1e-8)
     ap.add_argument("--ema_alpha", type=float, default=0.95)
     ap.add_argument("--ema_update_freq", type=int, default=1000)
-    ap.add_argument("--ema_val_freq", type=int, default=2000)
+    ap.add_argument("--ema_val_freq", type=int, default=UNIFIED_VAL_FREQ)
     ap.add_argument("--w_ema_l1", type=float, default=1.0)
     ap.add_argument("--w_ema_clip", type=float, default=0.5)
 

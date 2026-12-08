@@ -82,6 +82,15 @@ def _load_mb_taylorformer_cls():
 
 
 MB_TaylorFormer = _load_mb_taylorformer_cls()
+from swanlab_schema import (
+    PRIMARY_ARM_PRIORITY,
+    UNIFIED_LOG_FREQ,
+    UNIFIED_VAL_FREQ,
+    VIS_VAL_SYN,
+    format_final_eval,
+    format_train_log,
+    format_val_log,
+)
 from maritime_synth import (
     DEFAULT_020A_PRIORS_JSON,
     DEFAULT_020A_SYNTH_KWARGS,
@@ -664,8 +673,6 @@ def run_train(
                 "crop_size": args.crop_size, "mean_dl1": round(float(np.mean(dl1s)), 5), "repeat_diff": round(rep, 5)}
         sanity_json.write_text(json.dumps(info, indent=2), encoding="utf-8")
         logger.info(f"[SynthSanity] {info}")
-        if sw is not None:
-            sw.log_images("train/synth_sanity", saved, step=0, max_items=4)
 
     train_dl = DataLoader(
         train_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers,
@@ -785,8 +792,7 @@ def run_train(
                 "lr": f"{lr:.6e}", "sec_per_iter": round(s_it, 4), "data_sec": round(d_it, 4), "vram_gb": round(vram, 2),
             }, l_fields)
             if sw is not None:
-                sw.log({"train/loss": at, "train/l1": al, "train/fft": af, "train/lr": lr,
-                        "train/sec_per_iter": s_it, "train/vram_gb": vram}, step=step)
+                sw.log(format_train_log(at, lr, loss_l1=al), step=step)
             t_win = time.perf_counter(); st = sl = sf = ds_sum = 0.0; cnt = 0
 
         if step % args.val_freq == 0 or step == args.total_iters:
@@ -818,11 +824,8 @@ def run_train(
             cp_png = tdir / "curves.png"
             plot_curves(loss_csv, val_csv, cp_png)
             if sw is not None:
-                sw.log({"val/psnr_raw": pr, "val/ssim_raw": sr, "val/psnr_ema": pe, "val/ssim_ema": se,
-                        "val/best_psnr": best_psnr, "val/best_ssim": best_ssim}, step=step)
-                sw.log_images("val/samples", sorted(sdir.glob("*.png")), step=step, max_items=4)
-                if cp_png.is_file():
-                    sw.log_images("val/curves", [cp_png], step=step, max_items=1)
+                sw.log(format_val_log(cp, cs, best_psnr, best_ssim), step=step)
+                sw.log_images(VIS_VAL_SYN, sorted(sdir.glob("*.png")), step=step, max_items=4)
             t_win = time.perf_counter()
 
         if step % args.save_freq == 0 or step == args.total_iters:
@@ -910,14 +913,12 @@ def run_final_eval(
     sp.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     logger.info(f"[Eval] Summary written -> {sp}")
     if sw is not None:
-        flat: Dict[str, object] = {}
-        for an, ad in summary["arms"].items():  # type: ignore[union-attr]
-            for sn, sd in ad.items():
-                for mk, mv in sd.items():
-                    if isinstance(mv, (int, float)) and mk != "n":
-                        flat[f"final_eval/{an}/{sn}_{mk}"] = float(mv)
+        chosen_arm, flat = format_final_eval(
+            summary, preferred_arms=PRIMARY_ARM_PRIORITY["05_2025_MB-TaylorFormerV2"]
+        )
         if flat:
             sw.log(flat, step=eval_step)
+            logger.info(f"[SwanLab] Logged {len(flat)} final/* metrics for primary arm '{chosen_arm}'.")
     return summary
 
 
@@ -947,8 +948,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--fft_weight", type=float, default=0.1)
     ap.add_argument("--grad_clip", type=float, default=0.01)
     ap.add_argument("--ema_decay", type=float, default=0.999)
-    ap.add_argument("--log_freq", type=int, default=100)
-    ap.add_argument("--val_freq", type=int, default=5000)
+    ap.add_argument("--log_freq", type=int, default=UNIFIED_LOG_FREQ)
+    ap.add_argument("--val_freq", type=int, default=UNIFIED_VAL_FREQ)
     ap.add_argument("--save_freq", type=int, default=5000)
     ap.add_argument("--val_meta", type=str, default="meta_info_val_fast200.txt")
     ap.add_argument("--val_max_samples", type=int, default=None)
