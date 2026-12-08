@@ -53,8 +53,11 @@ NOTIFY_FILE = Path(os.environ.get("DEHAZE_NOTIFY_CONF", str(STATE_DIR / "notify.
 RCLONE_REMOTE = os.environ.get("RCLONE_REMOTE", "gdrive_b:DehazeBench")
 SWANLAB_PROJECT_URL = os.environ.get("SWANLAB_PROJECT_URL", "https://swanlab.cn/@xieyh/dehaze")
 
-REAP_GRACE_SEC = 180        # Ignore IDLE within first 3 min right after launch
-SHORT_RUN_FAIL_SEC = 300    # Sessions dying <5 min count toward crash-loop breaker
+REAP_GRACE_SEC = 300        # Ignore IDLE within first 5 min right after launch (env + dataset + resume)
+MAX_CONSEC_IDLE_TICKS = 2   # Require 2 consecutive IDLE ticks with stale local log before stopping
+LOCAL_LOG_ACTIVE_SEC = 240  # If local wrapper is alive and wrote output within 4 min, never treat as IDLE
+DONE_CHECK_INTERVAL_SEC = 900  # Throttle routine DONE.json polling to every 15m while BUSY/pending
+SHORT_RUN_FAIL_SEC = 480    # Sessions dying <8 min count toward crash-loop breaker
 MAX_CONSEC_SHORT_FAILS = 3
 
 
@@ -268,14 +271,18 @@ def ensure_initialized() -> Tuple[Dict[str, Any], Dict[str, Any]]:
             "managed_sessions": {},
             "consec_short_fails": {},
             "consec_auth_fails": 0,
+            "consec_idle_ticks": {},
             "reap_rclone_err_cnt": {},
+            "last_done_check_ts": {},
             "last_reclaim": None,
         },
     )
     st.setdefault("managed_sessions", {})
     st.setdefault("consec_short_fails", {})
     st.setdefault("consec_auth_fails", 0)
+    st.setdefault("consec_idle_ticks", {})
     st.setdefault("reap_rclone_err_cnt", {})
+    st.setdefault("last_done_check_ts", {})
     st.setdefault("last_reclaim", None)
     return q, st
 
@@ -470,6 +477,93 @@ def remote_done_exists(remote_base: str, run_name: str) -> Optional[bool]:
     return None
 
 
+def is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        return False
+
+
+def is_local_log_active(local_log: str, local_pid: int = 0, max_age_sec: int = LOCAL_LOG_ACTIVE_SEC) -> Tuple[bool, float]:
+    """Return (True, age_sec) when detached wrapper is alive and recently streamed output to local_log."""
+    if not local_log:
+        return False, float("inf")
+    lp = Path(local_log)
+    if not lp.is_file():
+        return False, float("inf")
+    try:
+        age = max(0.0, time.time() - lp.stat().st_mtime)
+    except OSError:
+        return False, float("inf")
+    if local_pid > 0 and not is_pid_alive(int(local_pid)):
+        return False, age
+    return (age < max_age_sec), age
+
+
+def parse_local_log_progress(run_name: str, local_log: str = "", save_freq: int = 1000) -> Dict[str, Any]:
+    """Parse latest ckpt/loss/val/swanlab progress from local runner log(s) as an offline/throttle fallback."""
+    out: Dict[str, Any] = {
+        "ckpt_step": 0,
+        "loss_step": 0,
+        "val_step": 0,
+        "best_psnr": "",
+        "best_ssim": "",
+        "swanlab_id": "",
+        "mtime": 0.0,
+    }
+    candidates: List[Path] = []
+    if local_log:
+        p = Path(local_log)
+        if p.is_file():
+            candidates.append(p)
+    if LOG_DIR.is_dir():
+        matched = sorted(LOG_DIR.glob(f"{run_name}_*.log"), key=lambda x: x.stat().st_mtime, reverse=True)
+        for p in matched[:3]:
+            if p not in candidates:
+                candidates.append(p)
+    for lp in candidates:
+        try:
+            st_stat = lp.stat()
+            if st_stat.st_size <= 0:
+                continue
+            txt = lp.read_text(encoding="utf-8", errors="ignore")[-262144:]
+        except OSError:
+            continue
+        ckpt_hits = [int(m) for m in re.findall(r"Saved rolling resume checkpoint @ step\s+(\d+)", txt)]
+        val_matches = re.findall(
+            r"\[Train\]\[VAL\]\s+step\s+(\d+).*?ema:\s*([\d.]+)\s*dB\s*/\s*([\d.]+).*?best:\s*([\d.]+)\s*dB",
+            txt,
+        )
+        val_hits = [int(m[0]) for m in val_matches]
+        loss_hits = [int(m) for m in re.findall(r"\[Train\]\s+step\s+(\d+)/\d+", txt)]
+        rid_hits = re.findall(r"swanlab_run_id=([A-Za-z0-9_-]{6,32})", txt)
+        if not rid_hits:
+            rid_hits = re.findall(r"\[SwanLab\]\s+Initialized.*?id=([A-Za-z0-9_-]{6,32})", txt)
+
+        cur_ckpt = max(ckpt_hits + val_hits) if (ckpt_hits or val_hits) else 0
+        cur_loss = max(loss_hits) if loss_hits else 0
+        if cur_ckpt <= 0 and cur_loss > 0 and save_freq > 0:
+            cur_ckpt = (cur_loss // save_freq) * save_freq
+        if cur_ckpt > out["ckpt_step"] or cur_loss > out["loss_step"]:
+            out["ckpt_step"] = max(out["ckpt_step"], cur_ckpt)
+            out["loss_step"] = max(out["loss_step"], cur_loss)
+            out["mtime"] = max(out["mtime"], st_stat.st_mtime)
+        if val_matches:
+            last_v = val_matches[-1]
+            vstep = int(last_v[0])
+            if vstep >= out["val_step"]:
+                out["val_step"] = vstep
+                out["best_psnr"] = f"{float(last_v[3]):.4f}"
+                out["best_ssim"] = f"{float(last_v[2]):.4f}"
+                out["mtime"] = max(out["mtime"], st_stat.st_mtime)
+        if rid_hits and not out["swanlab_id"]:
+            out["swanlab_id"] = rid_hits[-1]
+    return out
+
+
 def remote_progress_summary(
     remote_base: str,
     run_name: str,
@@ -477,14 +571,19 @@ def remote_progress_summary(
     swanlab_project: str = "dehaze",
     save_freq: int = 1000,
     fallback_swanlab_id: str = "",
+    local_log: str = "",
 ) -> Dict[str, Any]:
     """Fetch structured resume progress from Drive B using minimal rclone calls (2 calls max).
 
-    Also falls back to cached tiny metadata (loss.csv/val.csv/swanlab_run_id.txt) when rclone's
-    shared Google Drive client_id temporarily throttles QPM — while keeping DONE.json strictly fresh.
+    When rclone's shared Google Drive client_id temporarily throttles QPM, marks `fresh=False`
+    and cross-checks both local runner log(s) and cached metadata (explicitly tagging the source
+    so stale cache values are never presented as live Drive B progress). DONE.json is strictly fresh.
     """
     info: Dict[str, Any] = {
         "done": None,
+        "fresh": False,
+        "source": "none",
+        "cache_mtime": "",
         "has_resume": False,
         "resume_files": [],
         "ckpt_step": 0,
@@ -509,8 +608,8 @@ def remote_progress_summary(
 
     base_args = [
         "--config", str(RCLONE_CONF),
-        "--retries", "2",
-        "--low-level-retries", "8",
+        "--retries", "3",
+        "--low-level-retries", "10",
         "--log-level", "ERROR",
     ]
     # Call 1: single copy of tiny metadata files (total <200 KB) — avoids 4-5 separate root-ID lookups
@@ -530,25 +629,40 @@ def remote_progress_summary(
             "--include", "/stage1_base/val_stage1.csv",
             "--transfers", "4",
         ] + base_args,
-        timeout=55,
+        timeout=90,
     )
     err_cp_l = (err_cp + "\n" + out_cp).lower()
     dir_missing = (rc_cp == 3) or ("directory not found" in err_cp_l) or ("object not found" in err_cp_l)
     if rc_cp == 0:
         info["done"] = (cache_dir / "DONE.json").is_file()
+        info["fresh"] = True
+        info["source"] = "drive"
     elif dir_missing:
         info["done"] = False
+        info["fresh"] = True
+        info["source"] = "drive"
 
     # Call 2: single fast lsf of resume/ for .pth existence (skip if output dir missing or already DONE)
     if not dir_missing and info["done"] is not True:
         rc_ls, out_ls, _ = run_cmd_split(
             [rclone_bin, "lsf", f"{remote_base}/output/{run_name}/resume", "--files-only"] + base_args,
-            timeout=35,
+            timeout=45,
         )
         if rc_ls == 0:
             res_files = sorted(f"resume/{ln.strip()}" for ln in out_ls.splitlines() if ln.strip().endswith(".pth"))
             info["resume_files"] = res_files
             info["has_resume"] = bool(res_files)
+
+    newest_cache_ts = 0.0
+    for rel_m in ("train.log", "train/loss.csv", "train/val.csv", "stage1_base/loss_stage1.csv"):
+        mp = cache_dir / rel_m
+        if mp.is_file():
+            try:
+                newest_cache_ts = max(newest_cache_ts, mp.stat().st_mtime)
+            except OSError:
+                pass
+    if newest_cache_ts > 0:
+        info["cache_mtime"] = datetime.datetime.fromtimestamp(newest_cache_ts).strftime("%m-%d %H:%M")
 
     rid_p = cache_dir / "swanlab_run_id.txt"
     if rid_p.is_file():
@@ -608,9 +722,26 @@ def remote_progress_summary(
     if info["has_resume"] and info["ckpt_step"] <= 0:
         floor_save = (info["loss_step"] // save_freq) * save_freq if (info["loss_step"] > 0 and save_freq > 0) else 0
         info["ckpt_step"] = max(floor_save, info["val_step"])
-    elif not info["has_resume"] and info["ckpt_step"] > 0 and rc_cp != 0:
-        # Preserve cached resume hint only when live rclone copy was throttled
+    elif not info["has_resume"] and info["ckpt_step"] > 0 and not info["fresh"]:
         info["has_resume"] = True
+
+    if not info["fresh"]:
+        if info["ckpt_step"] > 0 or info["loss_step"] > 0 or info["swanlab_id"]:
+            info["source"] = "cache"
+        lp_info = parse_local_log_progress(run_name, local_log=local_log, save_freq=save_freq)
+        if lp_info["ckpt_step"] > info["ckpt_step"] or lp_info["loss_step"] > info["loss_step"]:
+            info["ckpt_step"] = max(info["ckpt_step"], lp_info["ckpt_step"])
+            info["loss_step"] = max(info["loss_step"], lp_info["loss_step"])
+            info["has_resume"] = info["has_resume"] or (info["ckpt_step"] > 0)
+            info["source"] = "local_log"
+            if lp_info["mtime"] > 0:
+                info["cache_mtime"] = datetime.datetime.fromtimestamp(lp_info["mtime"]).strftime("%m-%d %H:%M")
+        if lp_info["val_step"] > info["val_step"] and lp_info["best_psnr"]:
+            info["val_step"] = lp_info["val_step"]
+            info["best_psnr"] = lp_info["best_psnr"]
+            info["best_ssim"] = lp_info["best_ssim"]
+        if lp_info["swanlab_id"] and not info["swanlab_id"]:
+            info["swanlab_id"] = lp_info["swanlab_id"]
 
     info["swanlab_url"] = build_swanlab_url(swanlab_project, info["swanlab_id"])
     info["is_resume"] = bool(info["has_resume"] or info["loss_step"] > 0 or info["swanlab_id"])
@@ -653,6 +784,12 @@ def format_progress_cn(prog: Dict[str, Any]) -> str:
         parts.append(f"best {prog['best_psnr']} dB{ss}{vs}")
     if prog.get("swanlab_id"):
         parts.append(f"SwanLab: {prog['swanlab_id']}")
+    src = prog.get("source", "drive")
+    if prog.get("fresh") is False and src in ("cache", "local_log"):
+        mt = prog.get("cache_mtime", "")
+        mt_s = f" {mt}" if mt else ""
+        tag = f"Drive暂限流/参考本地日志{mt_s}，实际以SwanLab为准" if src == "local_log" else f"Drive暂限流/旧缓存{mt_s}，实际以SwanLab为准"
+        parts.append(f"[{tag}]")
     return " | ".join(parts)
 
 
@@ -892,6 +1029,8 @@ def _run_tick_locked(dry_run: bool = False) -> int:
     jobs_by_id = {j["id"]: j for j in q.get("jobs", [])}
     managed = st.get("managed_sessions", {})
     reap_err_cnt = st.setdefault("reap_rclone_err_cnt", {})
+    consec_idle = st.setdefault("consec_idle_ticks", {})
+    last_done_ts = st.setdefault("last_done_check_ts", {})
 
     # 1. REAP managed sessions (runs EVEN when PAUSE is active to guarantee zero idle CU burn!)
     for sname in list(managed.keys()):
@@ -908,9 +1047,13 @@ def _run_tick_locked(dry_run: bool = False) -> int:
         total_iters = extract_job_total_iters(job_obj)
         save_freq = extract_job_save_freq(job_obj)
         fallback_rid = str(info.get("swanlab_id", "")).strip()
-        done = remote_done_exists(remote_base, rname)
+        local_log_path = str(info.get("local_log", "")).strip()
+        local_pid = int(info.get("local_pid", 0) or 0)
 
         if sname not in live_by_name:
+            consec_idle.pop(sname, None)
+            done = remote_done_exists(remote_base, rname)
+            last_done_ts[rname] = now_ts()
             # Session already ended on server (completed + unassign, Colab reclaim/preemption, 12h timeout, or user stopped)
             if done is None:
                 ecnt = int(reap_err_cnt.get(sname, 0)) + 1
@@ -934,6 +1077,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                 swanlab_project=sw_proj,
                 save_freq=save_freq,
                 fallback_swanlab_id=fallback_rid,
+                local_log=local_log_path,
             )
             sw_url = prog["swanlab_url"]
             rid = prog["swanlab_id"]
@@ -1023,7 +1167,14 @@ def _run_tick_locked(dry_run: bool = False) -> int:
         reap_err_cnt.pop(sname, None)
         # Session is still alive on Colab server
         kstate, _ = get_session_kernel_state(colab_bin, sname)
+        prev_done_t = float(last_done_ts.get(rname, 0.0) or 0.0)
+        need_done_check = (kstate == "IDLE") or ((now_ts() - prev_done_t) >= DONE_CHECK_INTERVAL_SEC)
+        done = False
+        if need_done_check:
+            done = remote_done_exists(remote_base, rname)
+            last_done_ts[rname] = now_ts()
         if done is True:
+            consec_idle.pop(sname, None)
             log_line(f"[reap] DONE.json detected for '{rname}' while '{sname}' ({kstate}) is still alive -> stopping GPU!")
             if not dry_run:
                 prog = remote_progress_summary(
@@ -1033,6 +1184,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                     swanlab_project=sw_proj,
                     save_freq=save_freq,
                     fallback_swanlab_id=fallback_rid,
+                    local_log=local_log_path,
                 )
                 run_cmd([colab_bin, "stop", "-s", sname], timeout=45)
                 managed.pop(sname, None)
@@ -1049,7 +1201,24 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                     sound="fanfare",
                 )
         elif kstate == "IDLE" and age_sec >= REAP_GRACE_SEC:
-            log_line(f"[reap] Managed session '{sname}' is IDLE after {age_sec/60:.1f}m (no DONE.json) -> stopping to prevent idle CU burn!")
+            log_active, log_age = is_local_log_active(local_log_path, local_pid)
+            if log_active:
+                consec_idle.pop(sname, None)
+                log_line(
+                    f"[reap] Session '{sname}' reported IDLE after {age_sec/60:.1f}m, "
+                    f"but local wrapper (pid={local_pid}) wrote output {log_age:.0f}s ago -> keeping live training!"
+                )
+                continue
+            icnt = int(consec_idle.get(sname, 0)) + 1
+            consec_idle[sname] = icnt
+            if icnt < MAX_CONSEC_IDLE_TICKS:
+                log_line(
+                    f"[reap] Session '{sname}' reported IDLE ({icnt}/{MAX_CONSEC_IDLE_TICKS}, "
+                    f"log_age={log_age:.0f}s) after {age_sec/60:.1f}m; waiting for consecutive confirmation."
+                )
+                continue
+            consec_idle.pop(sname, None)
+            log_line(f"[reap] Managed session '{sname}' confirmed IDLE ({icnt}x, log_age={log_age:.0f}s) after {age_sec/60:.1f}m (no DONE.json) -> stopping to prevent idle CU burn!")
             if not dry_run:
                 run_cmd([colab_bin, "stop", "-s", sname], timeout=45)
                 managed.pop(sname, None)
@@ -1061,6 +1230,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                     swanlab_project=sw_proj,
                     save_freq=save_freq,
                     fallback_swanlab_id=fallback_rid,
+                    local_log=local_log_path,
                 )
                 prog_cn = format_progress_cn(prog)
                 rid = prog["swanlab_id"]
@@ -1113,6 +1283,9 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                         sound="alarm",
                     )
 
+        else:
+            consec_idle.pop(sname, None)
+
     # 2. ACTIVE GUARD: do not open duplicate GPU if any managed session or high-tier GPU is active
     if managed:
         for sname, info in managed.items():
@@ -1147,11 +1320,15 @@ def _run_tick_locked(dry_run: bool = False) -> int:
             continue
         if j.get("status") in ("completed", "stopped"):
             continue
-        if remote_done_exists(remote_base, j["run_name"]) is True:
-            log_line(f"[queue] '{j['run_name']}' already has DONE.json on Drive B -> marking completed.")
-            j["status"] = "completed"
-            j["completed_at"] = now_iso()
-            continue
+        prev_p_t = float(last_done_ts.get(j["run_name"], 0.0) or 0.0)
+        if (now_ts() - prev_p_t) >= DONE_CHECK_INTERVAL_SEC:
+            done_q = remote_done_exists(remote_base, j["run_name"])
+            last_done_ts[j["run_name"]] = now_ts()
+            if done_q is True:
+                log_line(f"[queue] '{j['run_name']}' already has DONE.json on Drive B -> marking completed.")
+                j["status"] = "completed"
+                j["completed_at"] = now_iso()
+                continue
         next_job = j
         break
 
