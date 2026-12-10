@@ -287,9 +287,39 @@ def ensure_initialized() -> Tuple[Dict[str, Any], Dict[str, Any]]:
     return q, st
 
 
+def build_subprocess_env() -> Dict[str, str]:
+    """Ensure launchd subprocesses (especially Go-based `rclone`) inherit macOS system proxy."""
+    env = os.environ.copy()
+    if not (env.get("HTTPS_PROXY") or env.get("https_proxy") or env.get("HTTP_PROXY") or env.get("http_proxy")):
+        try:
+            proxies = urllib.request.getproxies()
+        except Exception:
+            proxies = {}
+        http_p = proxies.get("http") or proxies.get("https")
+        https_p = proxies.get("https") or proxies.get("http")
+        if http_p:
+            env["HTTP_PROXY"] = http_p
+            env["http_proxy"] = http_p
+        if https_p:
+            env["HTTPS_PROXY"] = https_p
+            env["https_proxy"] = https_p
+        if (http_p or https_p) and not (env.get("NO_PROXY") or env.get("no_proxy")):
+            no_p = "localhost,127.0.0.1,::1,*.local,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12"
+            env["NO_PROXY"] = no_p
+            env["no_proxy"] = no_p
+    return env
+
+
 def run_cmd(cmd: List[str], timeout: int = 300) -> Tuple[int, str]:
     try:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
+        p = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout,
+            env=build_subprocess_env(),
+        )
         return p.returncode, p.stdout.strip()
     except subprocess.TimeoutExpired as e:
         out = (e.stdout or "") if isinstance(e.stdout, str) else ""
@@ -343,7 +373,14 @@ def get_usage_summary(colab_bin: str) -> str:
 def run_cmd_split(cmd: List[str], timeout: int = 30) -> Tuple[int, str, str]:
     """Run subprocess keeping stdout and stderr separate (avoids rclone NOTICE pollution)."""
     try:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
+        p = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout,
+            env=build_subprocess_env(),
+        )
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
         return 124, "", f"TIMEOUT({timeout}s)"
@@ -444,11 +481,93 @@ def is_offline_error(text: str) -> bool:
     )
 
 
-def remote_done_exists(remote_base: str, run_name: str) -> Optional[bool]:
-    """Return True if DONE.json exists on Drive B, False if confirmed absent, None if rclone/network unavailable."""
+def _parse_iso_ts(raw: str) -> Optional[float]:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    # Python 3.9 fromisoformat only accepts up to 6 fractional digits
+    s = re.sub(r"(\.\d{6})\d+", r"\1", s)
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def local_log_confirms_done(local_log: str) -> bool:
+    """Fallback completion check from local runner log if Drive B is temporarily unreachable."""
+    if not local_log:
+        return False
+    p = Path(local_log)
+    if not p.is_file():
+        return False
+    try:
+        size = p.stat().st_size
+        with p.open("rb") as f:
+            if size > 16384:
+                f.seek(size - 16384)
+            tail = f.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return False
+    if "[runner] Clean completion verified (DONE.json present)" in tail:
+        return True
+    return ("ALL DONE in " in tail) and ("colab exec exited rc=0" in tail)
+
+
+def remote_done_exists(
+    remote_base: str,
+    run_name: str,
+    min_mtime_ts: Optional[float] = None,
+) -> Optional[bool]:
+    """Return True if DONE.json exists on Drive B, False if confirmed absent, None if rclone/network unavailable.
+
+    When `min_mtime_ts` is supplied (e.g., while a session is still BUSY), only returns True if
+    DONE.json's ModTime is >= `min_mtime_ts` so a stale DONE.json cannot kill an active rerun.
+    """
     rclone_bin = get_rclone_bin()
     if not rclone_bin or not RCLONE_CONF.is_file():
         return None
+    if min_mtime_ts is not None:
+        rc, out, err = run_cmd_split(
+            [
+                rclone_bin,
+                "lsjson",
+                f"{remote_base}/output/{run_name}",
+                "--max-depth",
+                "1",
+                "--files-only",
+                "--include",
+                "DONE.json",
+                "--config",
+                str(RCLONE_CONF),
+                "--retries",
+                "3",
+                "--low-level-retries",
+                "8",
+                "--log-level",
+                "ERROR",
+            ],
+            timeout=45,
+        )
+        if rc == 0:
+            try:
+                items = json.loads(out or "[]")
+            except json.JSONDecodeError:
+                return None
+            for it in items:
+                if isinstance(it, dict) and it.get("Name") == "DONE.json":
+                    mt = _parse_iso_ts(str(it.get("ModTime", "")))
+                    return True if mt is None else (mt >= min_mtime_ts)
+            return False
+        err_l = (err + "\n" + out).lower()
+        if rc == 3 or "directory not found" in err_l or "object not found" in err_l:
+            return False
+        return None
+
     rc, out, err = run_cmd_split(
         [
             rclone_bin,
@@ -946,6 +1065,7 @@ PYEOF
             stdout=lf,
             stderr=subprocess.STDOUT,
             start_new_session=True,
+            env=build_subprocess_env(),
         )
 
     # Confirm the remote Jupyter kernel actually became BUSY (survives lid close!)
@@ -1053,8 +1173,11 @@ def _run_tick_locked(dry_run: bool = False) -> int:
         if sname not in live_by_name:
             consec_idle.pop(sname, None)
             done = remote_done_exists(remote_base, rname)
-            last_done_ts[rname] = now_ts()
+            if done is not None:
+                last_done_ts[rname] = now_ts()
             # Session already ended on server (completed + unassign, Colab reclaim/preemption, 12h timeout, or user stopped)
+            local_done = False
+            drive_check_failed = False
             if done is None:
                 ecnt = int(reap_err_cnt.get(sname, 0)) + 1
                 reap_err_cnt[sname] = ecnt
@@ -1064,10 +1187,18 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                         f"({ecnt}/2); deferring classification to next tick."
                     )
                     continue
-                log_line(
-                    f"[reap] Session '{sname}' gone after {age_sec/60:.1f}m and Drive B check failed {ecnt}x; "
-                    f"treating as NOT completed (strict DONE.json rule)."
-                )
+                if local_log_confirms_done(local_log_path):
+                    local_done = True
+                    log_line(
+                        f"[reap] Session '{sname}' gone after {age_sec/60:.1f}m and Drive B check failed {ecnt}x, "
+                        f"but local runner log confirmed DONE.json & rc=0 -> marking completed!"
+                    )
+                else:
+                    drive_check_failed = True
+                    log_line(
+                        f"[reap] Session '{sname}' gone after {age_sec/60:.1f}m and Drive B check failed {ecnt}x; "
+                        f"auto-PAUSING to prevent blind duplicate A100 allocation!"
+                    )
             reap_err_cnt.pop(sname, None)
 
             prog = remote_progress_summary(
@@ -1083,7 +1214,7 @@ def _run_tick_locked(dry_run: bool = False) -> int:
             rid = prog["swanlab_id"]
             prog_cn = format_progress_cn(prog)
 
-            if done is True or prog["done"] is True:
+            if done is True or prog["done"] is True or local_done:
                 log_line(f"[reap] Managed session '{sname}' ended and DONE.json verified -> marking '{rname}' completed! ({prog_cn})")
                 if job_obj is not None:
                     job_obj["status"] = "completed"
@@ -1096,6 +1227,19 @@ def _run_tick_locked(dry_run: bool = False) -> int:
                     level="timeSensitive",
                     sound="shake",
                 )
+            elif drive_check_failed:
+                if not dry_run:
+                    PAUSE_FILE.write_text(
+                        f"Auto-paused at {now_iso()}: Drive B rclone check failed 3x while reaping '{rname}' (preventing blind duplicate run).\n",
+                        encoding="utf-8",
+                    )
+                    notify_macos(
+                        "Drive B 校验失败，已自动暂停防重跑",
+                        f"任务：{rname} 会话已结束，但连续 3 次无法访问 Drive B 确认 DONE.json。\n进度：{prog_cn}\n已自动 PAUSE 防止浪费算力，请检查代理/rclone 后处理。",
+                        url=sw_url,
+                        level="timeSensitive",
+                        sound="shake",
+                    )
             else:
                 log_line(f"[reap] Managed session '{sname}' reclaimed/gone after {age_sec/60:.1f}m (NO DONE.json). Progress: {prog_cn}")
                 st["last_reclaim"] = {
@@ -1171,8 +1315,11 @@ def _run_tick_locked(dry_run: bool = False) -> int:
         need_done_check = (kstate == "IDLE") or ((now_ts() - prev_done_t) >= DONE_CHECK_INTERVAL_SEC)
         done = False
         if need_done_check:
-            done = remote_done_exists(remote_base, rname)
-            last_done_ts[rname] = now_ts()
+            # While BUSY, require DONE.json to be written after this session launched so stale DONE.json won't kill an active rerun
+            min_mt = (launched_ts - 60.0) if (kstate == "BUSY" and launched_ts > 0) else None
+            done = remote_done_exists(remote_base, rname, min_mtime_ts=min_mt)
+            if done is not None:
+                last_done_ts[rname] = now_ts()
         if done is True:
             consec_idle.pop(sname, None)
             log_line(f"[reap] DONE.json detected for '{rname}' while '{sname}' ({kstate}) is still alive -> stopping GPU!")
@@ -1323,11 +1470,18 @@ def _run_tick_locked(dry_run: bool = False) -> int:
         prev_p_t = float(last_done_ts.get(j["run_name"], 0.0) or 0.0)
         if (now_ts() - prev_p_t) >= DONE_CHECK_INTERVAL_SEC:
             done_q = remote_done_exists(remote_base, j["run_name"])
-            last_done_ts[j["run_name"]] = now_ts()
+            if done_q is not None:
+                last_done_ts[j["run_name"]] = now_ts()
             if done_q is True:
                 log_line(f"[queue] '{j['run_name']}' already has DONE.json on Drive B -> marking completed.")
                 j["status"] = "completed"
                 j["completed_at"] = now_iso()
+                continue
+            if done_q is None:
+                log_line(
+                    f"[queue] Deferring probe for '{j['run_name']}': Drive B DONE.json check failed "
+                    f"(refusing to risk duplicate A100 allocation)."
+                )
                 continue
         next_job = j
         break
