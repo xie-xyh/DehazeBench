@@ -1,0 +1,46 @@
+{
+  "track": "ours",
+  "arm": "Ours_Base",
+  "split": "syn_test_m61",
+  "n": 583,
+  "means": {
+    "psnr": 26.013,
+    "ssim": 0.9457,
+    "lpips": 0.0736,
+    "id_psnr": 37.96,
+    "id_ssim": 0.9795,
+    "id_count": 8
+  },
+  "by_regime": {
+    "dense_seafog": {
+      "n": 157,
+      "psnr": 25.0147,
+      "ssim": 0.937,
+      "lpips": 0.0845
+    },
+    "heavy_whiteout": {
+      "n": 105,
+      "psnr": 22.7848,
+      "ssim": 0.8939,
+      "lpips": 0.1527
+    },
+    "light_mist": {
+      "n": 93,
+      "psnr": 28.114,
+      "ssim": 0.9718,
+      "lpips": 0.0332
+    },
+    "moderate_haze": {
+      "n": 205,
+      "psnr": 26.321,
+      "ssim": 0.9629,
+      "lpips": 0.0494
+    },
+    "near_clear_guard": {
+      "n": 23,
+      "psnr": 36.3248,
+      "ssim": 0.9836,
+      "lpips": 0.0163
+    }
+  }
+}

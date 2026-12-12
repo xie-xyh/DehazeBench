@@ -1,0 +1,14 @@
+{
+  "model_id": "MaritimeSFNet",
+  "arm": "Ours_Base_Folded",
+  "gpu": "NVIDIA GeForce RTX 3090",
+  "input_hw": [
+    512,
+    512
+  ],
+  "precision": "strict_fp32",
+  "params_M": 4.648,
+  "latency_512_ms": 39.42,
+  "fps_512": 25.37,
+  "peak_vram_512_MB": null
+}

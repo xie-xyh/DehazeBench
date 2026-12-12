@@ -1,32 +1,37 @@
-"""Shared physics-grounded online maritime haze synthesis toolkit for DehazeBench.
-
-Directly mirrors BasicSR experiment 020a (`M6_maritime_wide_online` + `real_haze_priors.json`)
-without any BasicSR runtime dependency so all 10 repos in DehazeBench can share an identical,
-reproducible online training data distribution on MaritimeHazeV2.
-"""
+"""Shared online maritime haze synthesis and dataset utilities for DehazeBench."""
 
 from .dataset import (
     CLIP_MEAN,
     CLIP_STD,
     DEFAULT_020A_PRIORS_JSON,
     DEFAULT_020A_SYNTH_KWARGS,
+    DEFAULT_M61_PRIORS_JSON,
+    DEFAULT_M61_SYNTH_KWARGS,
+    DEFAULT_M61_SYNTH_METHOD,
     IMAGENET_MEAN,
     IMAGENET_STD,
     OnlineMaritimeHazePairDataset,
     PairedMaritimeEvalDataset,
     UnpairedRealHazyDataset,
+    get_synth_preset,
+    resolve_real_data_root,
 )
 from .maritime_haze_synth import MaritimeHazeSynthesizer
 
 __all__ = [
     "CLIP_MEAN",
     "CLIP_STD",
-    "IMAGENET_MEAN",
-    "IMAGENET_STD",
     "DEFAULT_020A_PRIORS_JSON",
     "DEFAULT_020A_SYNTH_KWARGS",
+    "DEFAULT_M61_PRIORS_JSON",
+    "DEFAULT_M61_SYNTH_KWARGS",
+    "DEFAULT_M61_SYNTH_METHOD",
+    "IMAGENET_MEAN",
+    "IMAGENET_STD",
     "MaritimeHazeSynthesizer",
     "OnlineMaritimeHazePairDataset",
     "PairedMaritimeEvalDataset",
     "UnpairedRealHazyDataset",
+    "get_synth_preset",
+    "resolve_real_data_root",
 ]

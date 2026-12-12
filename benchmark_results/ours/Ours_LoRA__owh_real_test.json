@@ -1,0 +1,27 @@
+{
+  "track": "ours",
+  "arm": "Ours_LoRA",
+  "split": "owh_real_test",
+  "n": 500,
+  "means": {
+    "niqe": 4.5676,
+    "brisque": 36.1338,
+    "niqe_640w": 4.9321,
+    "brisque_640w": 20.5659,
+    "musiq": 56.2777,
+    "maniqa": 0.347,
+    "clipiqa": 0.3456,
+    "fade": 1.4448,
+    "dL1_vs_hazy": 0.1235,
+    "dY_mean": -0.0809,
+    "y_std": 0.2328,
+    "dcp_mean": 0.3939,
+    "dcp_drop": 0.1378,
+    "dark_clip_pct": 1.2756,
+    "bright_clip_pct": 0.5229,
+    "sat_mean": 0.0832,
+    "smooth_hf": 2.739,
+    "sky_b_minus_r": 0.0627,
+    "sky_b_minus_r_delta": 0.0024
+  }
+}

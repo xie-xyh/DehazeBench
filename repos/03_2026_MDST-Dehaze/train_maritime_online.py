@@ -82,6 +82,8 @@ from metrics.losses import calc_content_loss, calc_self_perceptual_loss, calc_st
 from maritime_synth import (
     DEFAULT_020A_PRIORS_JSON,
     DEFAULT_020A_SYNTH_KWARGS,
+    get_synth_preset,
+    resolve_real_data_root,
     OnlineMaritimeHazePairDataset,
     PairedMaritimeEvalDataset,
     UnpairedRealHazyDataset,
@@ -1640,8 +1642,8 @@ def run_stage3_h2c(
             dataroot_depth=str(data_root / "synthetic" / "train" / "depth"),
             meta_info_file=str(data_root / "synthetic" / "meta_info_train.txt"),
             priors_json=args.priors_json,
-            synth_method="M6_maritime_wide_online",
-            synth_kwargs=dict(DEFAULT_020A_SYNTH_KWARGS),
+            synth_method=args.synth_method,
+            synth_kwargs=dict(args.synth_kwargs),
             resize_short_side_range=(args.resize_short_min, args.resize_short_max),
             max_synth_long_side=1600,
             crop_size=args.h2c_crop_size,
@@ -1677,7 +1679,7 @@ def run_stage3_h2c(
 
     val_meta = data_root / "synthetic" / args.val_meta
     syn_val_ds = PairedMaritimeEvalDataset(
-        dataroot_lq=str(data_root / "synthetic" / "val" / "lq"),
+        dataroot_lq=str(data_root / "synthetic" / "val" / args.lq_subdir),
         dataroot_gt=str(data_root / "synthetic" / "val" / "gt"),
         meta_info_file=str(val_meta) if val_meta.exists() else None,
         input_norm="none",
@@ -1685,7 +1687,7 @@ def run_stage3_h2c(
     )
     syn_val_loader = DataLoader(syn_val_ds, batch_size=1, shuffle=False, num_workers=min(2, args.num_workers), pin_memory=(device.type == "cuda"))
 
-    real_val_ds = UnpairedRealHazyDataset(root=str(data_root / "real_hazy" / "val"), crop_size=None, train=False, input_norm="none")
+    real_val_ds = UnpairedRealHazyDataset(root=str(Path(args.real_data_root) / "val"), crop_size=None, train=False, input_norm="none")
     if args.val_max_samples is not None and args.val_max_samples > 0:
         real_val_ds.paths = real_val_ds.paths[: args.val_max_samples]
     real_val_loader = DataLoader(real_val_ds, batch_size=1, shuffle=False, num_workers=min(2, args.num_workers), pin_memory=(device.type == "cuda"))
@@ -2007,7 +2009,7 @@ def run_final_eval(
             sub = "val" if split_name == "syn_val" else "test"
             mp = data_root / "synthetic" / meta_name
             ds = PairedMaritimeEvalDataset(
-                dataroot_lq=str(data_root / "synthetic" / sub / "lq"),
+                dataroot_lq=str(data_root / "synthetic" / sub / args.lq_subdir),
                 dataroot_gt=str(data_root / "synthetic" / sub / "gt"),
                 meta_info_file=str(mp) if mp.exists() else None,
                 input_norm="none",
@@ -2024,7 +2026,7 @@ def run_final_eval(
             logger.info(f"  {arm_name} | {split_name} (n={len(ds)}): PSNR={pv:.4f} dB, SSIM={sv:.5f}")
 
         for rsplit in ("val", "test"):
-            rdir = data_root / "real_hazy" / rsplit
+            rdir = Path(args.real_data_root) / rsplit
             if not rdir.is_dir():
                 continue
             ds_r = UnpairedRealHazyDataset(root=str(rdir), crop_size=None, train=False, input_norm="none")
@@ -2072,7 +2074,9 @@ def parse_args() -> argparse.Namespace:
                     help="c2h=faithful PR 2026 online Fourier haze transfer; m6=020a physics; hybrid=mix")
     ap.add_argument("--m6_prob", type=float, default=0.5, help="M6 mix prob when --haze_source hybrid")
     ap.add_argument("--data_root", type=str, default=str(REPO_ROOT / "datasets" / "MaritimeHazeV2"))
-    ap.add_argument("--priors_json", type=str, default=DEFAULT_020A_PRIORS_JSON)
+    ap.add_argument("--protocol", choices=["m61", "m6"], default="m61")
+    ap.add_argument("--real_data_root", type=str, default="")
+    ap.add_argument("--priors_json", type=str, default="")
     ap.add_argument("--out_dir", type=str, default=str(REPO_ROOT / "outputs" / "03_2026_MDST_Dehaze_MHv2_C2Honline"))
     ap.add_argument("--seed", type=int, default=3407)
     ap.add_argument("--num_workers", type=int, default=4)
@@ -2127,7 +2131,17 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--swanlab_resume_id", type=str, default="")
     ap.add_argument("--swanlab_backfill_csv", action="store_true", default=True)
     ap.add_argument("--no_swanlab_backfill_csv", action="store_false", dest="swanlab_backfill_csv")
-    return ap.parse_args()
+    args = ap.parse_args()
+    _preset = get_synth_preset(args.protocol)
+    args.synth_method = str(_preset["synth_method"])
+    args.synth_kwargs = dict(_preset["synth_kwargs"])
+    args.lq_subdir = str(_preset["lq_subdir"])
+    if not args.priors_json:
+        args.priors_json = str(_preset["priors_json"])
+    _rroot, _rman = resolve_real_data_root(str(REPO_ROOT), args.real_data_root or None, args.protocol)
+    args.real_data_root = _rroot
+    args.real_train_manifest = _rman
+    return args
 
 
 def main() -> None:
@@ -2152,7 +2166,11 @@ def main() -> None:
 
     data_root = Path(args.data_root)
     clear_paths = list_clear_paths(data_root / "synthetic" / "train" / "gt", data_root / "synthetic" / "meta_info_train.txt")
-    style_paths = list_recursive_images(data_root / "real_hazy" / "train")
+    if args.real_train_manifest and Path(args.real_train_manifest).is_file():
+        style_paths = [str(Path(args.real_data_root) / "train" / ln.strip()) for ln in open(args.real_train_manifest) if ln.strip()]
+        style_paths = [p for p in style_paths if Path(p).is_file()]
+    else:
+        style_paths = list_recursive_images(Path(args.real_data_root) / "train")
     logger.info(f"Dataset MaritimeHazeV2: clear={len(clear_paths)}, real_hazy/train={len(style_paths)} | haze_source={args.haze_source}")
 
     run_cfg = {

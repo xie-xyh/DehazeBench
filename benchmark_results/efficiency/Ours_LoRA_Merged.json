@@ -1,0 +1,14 @@
+{
+  "model_id": "MaritimeLoRANet",
+  "arm": "Ours_LoRA_Merged",
+  "gpu": "NVIDIA GeForce RTX 3090",
+  "input_hw": [
+    512,
+    512
+  ],
+  "precision": "strict_fp32",
+  "params_M": 4.928,
+  "latency_512_ms": 40.43,
+  "fps_512": 24.74,
+  "peak_vram_512_MB": null
+}

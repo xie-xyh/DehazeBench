@@ -103,6 +103,8 @@ from swanlab_schema import (
 from maritime_synth import (
     DEFAULT_020A_PRIORS_JSON,
     DEFAULT_020A_SYNTH_KWARGS,
+    get_synth_preset,
+    resolve_real_data_root,
     OnlineMaritimeHazePairDataset,
     PairedMaritimeEvalDataset,
     UnpairedRealHazyDataset,
@@ -1120,13 +1122,13 @@ def run_train(
     if not priors_path.is_file():
         raise FileNotFoundError(f"Missing real_haze_priors.json at {priors_path}")
 
-    synth_kwargs = dict(DEFAULT_020A_SYNTH_KWARGS)
+    synth_kwargs = dict(args.synth_kwargs)
     train_ds = OnlineMaritimeHazePairDataset(
         dataroot_gt=str(data_root / "synthetic" / "train" / "gt"),
         dataroot_depth=str(data_root / "synthetic" / "train" / "depth"),
         meta_info_file=str(data_root / "synthetic" / "meta_info_train.txt"),
         priors_json=str(priors_path),
-        synth_method="M6_maritime_wide_online",
+        synth_method=args.synth_method,
         synth_kwargs=synth_kwargs,
         resize_short_side_range=(args.resize_short_min, args.resize_short_max),
         max_synth_long_side=args.max_synth_long_side,
@@ -1142,7 +1144,7 @@ def run_train(
 
     val_meta = data_root / "synthetic" / args.val_meta
     val_ds = PairedMaritimeEvalDataset(
-        dataroot_lq=str(data_root / "synthetic" / "val" / "lq"),
+        dataroot_lq=str(data_root / "synthetic" / "val" / args.lq_subdir),
         dataroot_gt=str(data_root / "synthetic" / "val" / "gt"),
         meta_info_file=str(val_meta) if val_meta.exists() else None,
         input_norm="none",
@@ -1579,7 +1581,7 @@ def run_final_eval(
         "arch_preset": args.arch_preset,
         "network_g": network_g,
         "dataset": "MaritimeHazeV2",
-        "synth_method": "M6_maritime_wide_online",
+        "synth_method": args.synth_method,
         "evaluated_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "arms": {},
     }
@@ -1601,7 +1603,7 @@ def run_final_eval(
             sub = "val" if split_name == "syn_val" else "test"
             meta_p = data_root / "synthetic" / meta_name
             ds = PairedMaritimeEvalDataset(
-                dataroot_lq=str(data_root / "synthetic" / sub / "lq"),
+                dataroot_lq=str(data_root / "synthetic" / sub / args.lq_subdir),
                 dataroot_gt=str(data_root / "synthetic" / sub / "gt"),
                 meta_info_file=str(meta_p) if meta_p.exists() else None,
                 input_norm="none",
@@ -1629,7 +1631,7 @@ def run_final_eval(
             logger.info(f"  {arm_name} | {split_name} (n={len(ds)}): PSNR={psnr_v:.4f} dB, SSIM={ssim_v:.5f}")
 
         for rsplit in ("val", "test"):
-            rdir = data_root / "real_hazy" / rsplit
+            rdir = Path(args.real_data_root) / rsplit
             if not rdir.is_dir():
                 continue
             ds_r = UnpairedRealHazyDataset(root=str(rdir), crop_size=None, train=False, input_norm="none")
@@ -1751,7 +1753,9 @@ def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="StarIR (TPAMI 2026) MaritimeHazeV2 online-synthesis trainer")
     ap.add_argument("--stage", choices=["all", "train", "eval"], default="all")
     ap.add_argument("--data_root", type=str, default=str(REPO_ROOT / "datasets" / "MaritimeHazeV2"))
-    ap.add_argument("--priors_json", type=str, default=DEFAULT_020A_PRIORS_JSON)
+    ap.add_argument("--protocol", choices=["m61", "m6"], default="m61")
+    ap.add_argument("--real_data_root", type=str, default="")
+    ap.add_argument("--priors_json", type=str, default="")
     ap.add_argument("--out_dir", type=str, default=str(REPO_ROOT / "outputs" / "02_2026_StarIR_MHv2_M6online"))
     ap.add_argument("--seed", type=int, default=3407)
     ap.add_argument("--num_workers", type=int, default=8)
@@ -1829,7 +1833,17 @@ def parse_args() -> argparse.Namespace:
         help="If resume='must' is rejected by server (not network/auth), delete old cloud run and backfill CSV into one fresh run",
     )
     ap.add_argument("--no_swanlab_replace_on_resume_fail", action="store_false", dest="swanlab_replace_on_resume_fail")
-    return ap.parse_args()
+    args = ap.parse_args()
+    _preset = get_synth_preset(args.protocol)
+    args.synth_method = str(_preset["synth_method"])
+    args.synth_kwargs = dict(_preset["synth_kwargs"])
+    args.lq_subdir = str(_preset["lq_subdir"])
+    if not args.priors_json:
+        args.priors_json = str(_preset["priors_json"])
+    _rroot, _rman = resolve_real_data_root(str(REPO_ROOT), args.real_data_root or None, args.protocol)
+    args.real_data_root = _rroot
+    args.real_train_manifest = _rman
+    return args
 
 
 def main() -> None:
@@ -1873,7 +1887,7 @@ def main() -> None:
         "device": gpu_info,
         "network_g": network_g,
         "args": vars(args),
-        "synth_kwargs": DEFAULT_020A_SYNTH_KWARGS,
+        "synth_kwargs": args.synth_kwargs,
         "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
     }
     (out_dir / "run_config.json").write_text(

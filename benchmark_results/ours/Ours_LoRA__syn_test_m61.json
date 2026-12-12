@@ -1,0 +1,11 @@
+{
+  "track": "ours",
+  "arm": "Ours_LoRA",
+  "split": "syn_test_m61",
+  "n": 583,
+  "means": {
+    "psnr": 22.0447,
+    "ssim": 0.88602,
+    "lpips": 0.13581
+  }
+}

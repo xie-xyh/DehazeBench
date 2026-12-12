@@ -94,6 +94,8 @@ from swanlab_schema import (
 from maritime_synth import (
     DEFAULT_020A_PRIORS_JSON,
     DEFAULT_020A_SYNTH_KWARGS,
+    get_synth_preset,
+    resolve_real_data_root,
     OnlineMaritimeHazePairDataset,
     PairedMaritimeEvalDataset,
     UnpairedRealHazyDataset,
@@ -641,8 +643,8 @@ def run_train(
         dataroot_depth=str(dr / "synthetic" / "train" / "depth"),
         meta_info_file=str(dr / "synthetic" / "meta_info_train.txt"),
         priors_json=args.priors_json,
-        synth_method="M6_maritime_wide_online",
-        synth_kwargs=dict(DEFAULT_020A_SYNTH_KWARGS),
+        synth_method=args.synth_method,
+        synth_kwargs=dict(args.synth_kwargs),
         resize_short_side_range=(args.resize_short_min, args.resize_short_max),
         max_synth_long_side=1600,
         crop_size=args.crop_size,
@@ -684,7 +686,7 @@ def run_train(
 
     vm = dr / "synthetic" / args.val_meta
     val_ds = PairedMaritimeEvalDataset(
-        dataroot_lq=str(dr / "synthetic" / "val" / "lq"),
+        dataroot_lq=str(dr / "synthetic" / "val" / args.lq_subdir),
         dataroot_gt=str(dr / "synthetic" / "val" / "gt"),
         meta_info_file=str(vm) if vm.exists() else None,
         input_norm="none",
@@ -858,7 +860,7 @@ def run_final_eval(
     summary: Dict[str, object] = {
         "model": f"05_2025_MB-TaylorFormerV2-{args.arch_size}",
         "dataset": "MaritimeHazeV2",
-        "synth_method": "M6_maritime_wide_online",
+        "synth_method": args.synth_method,
         "precision": "strict_fp32",
         "evaluated_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "arms": {},
@@ -876,7 +878,7 @@ def run_final_eval(
         for sname, mfile, sub in [("syn_val", "meta_info_val.txt", "val"), ("syn_test", "meta_info_test.txt", "test")]:
             mp = dr / "synthetic" / mfile
             ds = PairedMaritimeEvalDataset(
-                dataroot_lq=str(dr / "synthetic" / sub / "lq"),
+                dataroot_lq=str(dr / "synthetic" / sub / args.lq_subdir),
                 dataroot_gt=str(dr / "synthetic" / sub / "gt"),
                 meta_info_file=str(mp) if mp.exists() else None,
                 input_norm="none", max_samples=args.eval_max_samples,
@@ -889,7 +891,7 @@ def run_final_eval(
             ares[sname] = {"n": len(ds), "psnr": round(pv, 4), "ssim": round(sv, 5)}
             logger.info(f"  {aname} | {sname} (n={len(ds)}): PSNR={pv:.4f} dB, SSIM={sv:.5f}")
         for rsub in ("val", "test"):
-            rdir = dr / "real_hazy" / rsub
+            rdir = Path(args.real_data_root) / rsub
             if not rdir.is_dir():
                 continue
             ds_r = UnpairedRealHazyDataset(root=str(rdir), crop_size=None, train=False, input_norm="none")
@@ -927,7 +929,9 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--stage", choices=["all", "train", "eval"], default="all")
     ap.add_argument("--arch_size", choices=["B", "L"], default="B")
     ap.add_argument("--data_root", type=str, default=str(REPO_ROOT / "datasets" / "MaritimeHazeV2"))
-    ap.add_argument("--priors_json", type=str, default=DEFAULT_020A_PRIORS_JSON)
+    ap.add_argument("--protocol", choices=["m61", "m6"], default="m61")
+    ap.add_argument("--real_data_root", type=str, default="")
+    ap.add_argument("--priors_json", type=str, default="")
     ap.add_argument("--out_dir", type=str, default=str(REPO_ROOT / "outputs" / "05_2025_MB_TaylorFormerV2_B_MHv2_M6online"))
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--num_workers", type=int, default=6)
@@ -967,7 +971,17 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--swanlab_tags", type=str, default="DehazeBench,MB-TaylorFormerV2,MaritimeHazeV2,M6online")
     ap.add_argument("--swanlab_description", type=str, default="")
     ap.add_argument("--swanlab_resume_id", type=str, default="")
-    return ap.parse_args()
+    args = ap.parse_args()
+    _preset = get_synth_preset(args.protocol)
+    args.synth_method = str(_preset["synth_method"])
+    args.synth_kwargs = dict(_preset["synth_kwargs"])
+    args.lq_subdir = str(_preset["lq_subdir"])
+    if not args.priors_json:
+        args.priors_json = str(_preset["priors_json"])
+    _rroot, _rman = resolve_real_data_root(str(REPO_ROOT), args.real_data_root or None, args.protocol)
+    args.real_data_root = _rroot
+    args.real_train_manifest = _rman
+    return args
 
 
 def main() -> None:
@@ -995,7 +1009,7 @@ def main() -> None:
         "git_sha": get_git_sha(REPO_ROOT),
         "device": gpu_info,
         "arch": ARCH_PRESETS[args.arch_size],
-        "synth_kwargs": DEFAULT_020A_SYNTH_KWARGS,
+        "synth_kwargs": args.synth_kwargs,
         "args": vars(args),
         "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
     }

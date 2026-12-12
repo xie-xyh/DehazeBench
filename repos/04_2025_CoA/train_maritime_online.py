@@ -92,6 +92,8 @@ from maritime_synth import (
     CLIP_STD,
     DEFAULT_020A_PRIORS_JSON,
     DEFAULT_020A_SYNTH_KWARGS,
+    get_synth_preset,
+    resolve_real_data_root,
     OnlineMaritimeHazePairDataset,
     PairedMaritimeEvalDataset,
     UnpairedRealHazyDataset,
@@ -815,8 +817,8 @@ def make_m6_loader(args: argparse.Namespace, batch_size: int, crop_size: int, se
         dataroot_depth=str(dr / "synthetic" / "train" / "depth"),
         meta_info_file=str(dr / "synthetic" / "meta_info_train.txt"),
         priors_json=args.priors_json,
-        synth_method="M6_maritime_wide_online",
-        synth_kwargs=dict(DEFAULT_020A_SYNTH_KWARGS),
+        synth_method=args.synth_method,
+        synth_kwargs=dict(args.synth_kwargs),
         resize_short_side_range=(args.resize_short_min, args.resize_short_max),
         max_synth_long_side=1600,
         crop_size=crop_size,
@@ -839,14 +841,14 @@ def make_val_loaders(args: argparse.Namespace, device: torch.device):
     dr = Path(args.data_root)
     vm = dr / "synthetic" / args.val_meta
     syn_ds = PairedMaritimeEvalDataset(
-        dataroot_lq=str(dr / "synthetic" / "val" / "lq"),
+        dataroot_lq=str(dr / "synthetic" / "val" / args.lq_subdir),
         dataroot_gt=str(dr / "synthetic" / "val" / "gt"),
         meta_info_file=str(vm) if vm.exists() else None,
         input_norm="clip",
         max_samples=args.val_max_samples,
     )
     syn_dl = DataLoader(syn_ds, batch_size=1, shuffle=False, num_workers=min(2, args.num_workers), pin_memory=(device.type == "cuda"))
-    real_ds = UnpairedRealHazyDataset(root=str(dr / "real_hazy" / "val"), crop_size=None, train=False, input_norm="clip")
+    real_ds = UnpairedRealHazyDataset(root=str(Path(args.real_data_root) / "val"), crop_size=None, train=False, input_norm="clip")
     if args.val_max_samples is not None and args.val_max_samples > 0:
         real_ds.paths = real_ds.paths[: args.val_max_samples]
     real_dl = DataLoader(real_ds, batch_size=1, shuffle=False, num_workers=min(2, args.num_workers), pin_memory=(device.type == "cuda"))
@@ -1331,7 +1333,7 @@ def build_or_load_haze_prompt(
     # 2. Faithful CLIP-LIT 16-token prompt learning on MHv2 train splits (zero leakage!)
     t0 = time.perf_counter()
     dr = Path(args.data_root)
-    hazy_paths = sorted(str(p) for p in (dr / "real_hazy" / "train").rglob("*") if p.suffix.lower() in IMG_EXTS)
+    hazy_paths = sorted(str(p) for p in (Path(args.real_data_root) / "train").rglob("*") if p.suffix.lower() in IMG_EXTS)
     meta_tr = dr / "synthetic" / "meta_info_train.txt"
     gt_root = dr / "synthetic" / "train" / "gt"
     clear_paths = [str(gt_root / ln.strip()) for ln in meta_tr.read_text().splitlines() if ln.strip() and (gt_root / ln.strip()).exists()]
@@ -1437,7 +1439,8 @@ def run_stage3_ema(
 
     dr = Path(args.data_root)
     real_tr_ds = UnpairedRealHazyDataset(
-        root=str(dr / "real_hazy" / "train"),
+        root=str(Path(args.real_data_root) / "train"),
+        meta_info_file=args.real_train_manifest,
         crop_size=args.ema_crop_size,
         train=True,
         use_hflip=True,
@@ -1627,7 +1630,7 @@ def run_final_eval(
     summary: Dict[str, object] = {
         "model": "04_2025_CoA",
         "dataset": "MaritimeHazeV2",
-        "synth_method": "M6_maritime_wide_online",
+        "synth_method": args.synth_method,
         "precision": "strict_fp32",
         "evaluated_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "arms": {},
@@ -1648,7 +1651,7 @@ def run_final_eval(
         for sname, mfile, sub in [("syn_val", "meta_info_val.txt", "val"), ("syn_test", "meta_info_test.txt", "test")]:
             mp = dr / "synthetic" / mfile
             ds = PairedMaritimeEvalDataset(
-                dataroot_lq=str(dr / "synthetic" / sub / "lq"),
+                dataroot_lq=str(dr / "synthetic" / sub / args.lq_subdir),
                 dataroot_gt=str(dr / "synthetic" / sub / "gt"),
                 meta_info_file=str(mp) if mp.exists() else None,
                 input_norm="clip",
@@ -1663,7 +1666,7 @@ def run_final_eval(
             logger.info(f"  {arm_name} | {sname} (n={len(ds)}): PSNR={pv:.4f} dB, SSIM={sv:.5f}")
 
         for rsub in ("val", "test"):
-            rdir = dr / "real_hazy" / rsub
+            rdir = Path(args.real_data_root) / rsub
             if not rdir.is_dir():
                 continue
             ds_r = UnpairedRealHazyDataset(root=str(rdir), crop_size=None, train=False, input_norm="clip")
@@ -1706,7 +1709,9 @@ def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="CoA (CVPR 2025) MaritimeHazeV2 3-stage online trainer")
     ap.add_argument("--stage", choices=["all", "teacher", "kd", "prompt", "ema", "reparam", "eval"], default="all")
     ap.add_argument("--data_root", type=str, default=str(REPO_ROOT / "datasets" / "MaritimeHazeV2"))
-    ap.add_argument("--priors_json", type=str, default=DEFAULT_020A_PRIORS_JSON)
+    ap.add_argument("--protocol", choices=["m61", "m6"], default="m61")
+    ap.add_argument("--real_data_root", type=str, default="")
+    ap.add_argument("--priors_json", type=str, default="")
     ap.add_argument("--clip_dir", type=str, default=str(THIS_DIR / "clip_model"))
     ap.add_argument("--out_dir", type=str, default=str(REPO_ROOT / "outputs" / "04_2025_CoA_MHv2_M6online"))
     ap.add_argument("--seed", type=int, default=2024)
@@ -1771,7 +1776,17 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--swanlab_tags", type=str, default="DehazeBench,CoA,MaritimeHazeV2,M6online")
     ap.add_argument("--swanlab_description", type=str, default="")
     ap.add_argument("--swanlab_resume_id", type=str, default="")
-    return ap.parse_args()
+    args = ap.parse_args()
+    _preset = get_synth_preset(args.protocol)
+    args.synth_method = str(_preset["synth_method"])
+    args.synth_kwargs = dict(_preset["synth_kwargs"])
+    args.lq_subdir = str(_preset["lq_subdir"])
+    if not args.priors_json:
+        args.priors_json = str(_preset["priors_json"])
+    _rroot, _rman = resolve_real_data_root(str(REPO_ROOT), args.real_data_root or None, args.protocol)
+    args.real_data_root = _rroot
+    args.real_train_manifest = _rman
+    return args
 
 
 def main() -> None:
@@ -1802,7 +1817,7 @@ def main() -> None:
         "model": "04_2025_CoA",
         "git_sha": get_git_sha(REPO_ROOT),
         "device": gpu_info,
-        "synth_kwargs": DEFAULT_020A_SYNTH_KWARGS,
+        "synth_kwargs": args.synth_kwargs,
         "args": vars(args),
         "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
     }

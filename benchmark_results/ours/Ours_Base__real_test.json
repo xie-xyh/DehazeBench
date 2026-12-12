@@ -1,0 +1,27 @@
+{
+  "track": "ours",
+  "arm": "Ours_Base",
+  "split": "real_test",
+  "n": 133,
+  "means": {
+    "niqe": 5.0741,
+    "brisque": 30.6372,
+    "niqe_640w": 5.463,
+    "brisque_640w": 27.5505,
+    "musiq": 58.0227,
+    "maniqa": 0.3385,
+    "clipiqa": 0.4538,
+    "fade": 2.382,
+    "dL1_vs_hazy": 0.0548,
+    "dY_mean": -0.0296,
+    "y_std": 0.1645,
+    "dcp_mean": 0.4627,
+    "dcp_drop": 0.0462,
+    "dark_clip_pct": 0.1134,
+    "bright_clip_pct": 0.3892,
+    "sat_mean": 0.0666,
+    "smooth_hf": 1.5294,
+    "sky_b_minus_r": 0.0467,
+    "sky_b_minus_r_delta": 0.005
+  }
+}

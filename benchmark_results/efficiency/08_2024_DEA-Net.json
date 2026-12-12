@@ -1,0 +1,14 @@
+{
+  "model_id": "08_2024_DEA-Net",
+  "arm": "08_2024_DEA-Net",
+  "gpu": "NVIDIA GeForce RTX 3090",
+  "input_hw": [
+    512,
+    512
+  ],
+  "precision": "strict_fp32",
+  "params_M": 3.653,
+  "latency_512_ms": 26.17,
+  "fps_512": 38.21,
+  "peak_vram_512_MB": 300.2
+}
