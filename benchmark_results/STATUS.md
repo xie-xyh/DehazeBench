@@ -11,5 +11,5 @@ Last updated: 2026-12-12 20:03 (UTC+8)
 | W1 | `retrained` | `08_2024_DEA-Net` (`M6.1` 100k `bs=8, 512`, L1+CR + DEConv fold) | `d533` GPU 0 | **AUTO-CHAINED** | Runs right after W0 in `run_d533_gpu0.sh` |
 | W2 | `retrained` | `02_2026_StarIR` (`M6.1` 100k `bs=4×2, 512`) | `d533` GPU 0 | **AUTO-CHAINED** | Runs right after `08_DEA-Net` in `run_d533_gpu0.sh` |
 | W2 | `retrained` | `03_2026_MDST-Dehaze` (`M6.1` hybrid + `MRH`) | `hust` GPU 1 | **AUTO-CHAINED** | Runs right after `01_BiLaLoRA` in `run_hust_gpu1.sh` |
-| W2 | `retrained` | `04_2025_CoA` (`M6.1` Teacher+KD + `MRH` EMA) | `hust` GPU 0 | **QUEUED** | Needs `res2net101` + `RN101.pt` synced to `hust` after `05_MBTaylorV2` |
+| W2 | `retrained` | `04_2025_CoA` (`M6.1` Teacher+KD + `MRH` EMA) | `hust` GPU 0 | **AUTO-CHAINED** | `res2net101` MD5 verified on `hust`; `run_hust_gpu0_wave2_coa.sh` auto-starts after PID `1668135` |
 | W3 | `retrained` | `06_2025_WDMamba` (`M6.1` 100k `bs=4×2, 256`, DWT+L1+SSIM+FFT) | `d533` GPU 0 | **AUTO-CHAINED** | Runs right after `02_StarIR` in `run_d533_gpu0.sh` |
