@@ -45,6 +45,9 @@ All metrics use the single decoupled evaluator `eval_unified_png.py` (`pyiqa 0.1
 
 | Track | Model | MRH FADE↓ | MRH NIQE↓ | MRH BRISQ↓ (@640) | MRH MUSIQ↑ | MRH `sky_dBR` | OWH FADE↓ | OWH NIQE↓ | OWH BRISQ↓ (@640) | OWH MUSIQ↑ | OWH `sky_dBR` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `retrained` | **01_BiLaLoRA_m61_Base** | 2.345 | 4.454 | 28.34 (25.15) | 57.62 | +0.0070 | 2.101 | 4.699 | 33.33 (21.84) | 53.11 | +0.0143 |
+| `retrained` | **01_BiLaLoRA_m61_Full** | 2.199 | 4.395 | 28.09 (24.94) | 57.76 | +0.0071 | 1.900 | 4.618 | 33.22 (21.89) | 53.11 | +0.0148 |
+| `retrained` | **01_BiLaLoRA_m61_FullCLIP** | 0.422 | 3.601 | 18.99 (22.26) | 57.34 | +0.0168 | 0.275 | 3.788 | 16.06 (21.87) | 54.41 | -0.0178 |
 | `ours` | **Ours_Base** | 2.382 | 5.074 | 30.64 (27.55) | 58.02 | +0.0050 | 2.288 | 5.466 | 35.09 (23.22) | 54.22 | -0.0003 |
 | `ours` | **Ours_LoRA** | 1.397 | 4.261 | 28.35 (23.08) | 60.82 | +0.0069 | 1.445 | 4.568 | 36.13 (20.57) | 56.28 | +0.0024 |
 
@@ -52,6 +55,9 @@ All metrics use the single decoupled evaluator `eval_unified_png.py` (`pyiqa 0.1
 
 | Track | Model | M6.1 PSNR↑ | M6.1 SSIM↑ | M6.1 LPIPS↓ | M6.1 `idPSNR`↑ | OWH Mist | OWH Mod | OWH Dense | OWH Macro PSNR↑ |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `retrained` | **01_BiLaLoRA_m61_Base** | 24.68 | 0.9340 | 0.1094 | 37.76 | — | — | — | — |
+| `retrained` | **01_BiLaLoRA_m61_Full** | 24.33 | 0.9318 | 0.1129 | 35.76 | — | — | — | — |
+| `retrained` | **01_BiLaLoRA_m61_FullCLIP** | 15.35 | 0.6648 | 0.3764 | 15.98 | — | — | — | — |
 | `ours` | **Ours_Base** | 26.01 | 0.9457 | 0.0736 | 37.96 | — | — | — | — |
 | `ours` | **Ours_LoRA** | 22.04 | 0.8860 | 0.1358 | — | — | — | — | — |
 
