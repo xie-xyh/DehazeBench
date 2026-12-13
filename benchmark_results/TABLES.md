@@ -9,6 +9,10 @@ All metrics use the single decoupled evaluator `eval_unified_png.py` (`pyiqa 0.1
 
 | Track | Model | MRH FADE↓ | MRH NIQE↓ | MRH BRISQ↓ (@640) | MRH MUSIQ↑ | MRH `sky_dBR` | OWH FADE↓ | OWH NIQE↓ | OWH BRISQ↓ (@640) | OWH MUSIQ↑ | OWH `sky_dBR` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `zeroshot` | **01_2026_BiLaLoRA** | 0.943 | 5.378 | 21.36 (16.71) | 65.31 | +0.2397 | 0.855 | 5.915 | 25.55 (18.29) | 60.99 | +0.2453 |
+| `zeroshot` | **02_2026_StarIR** | 2.509 | 4.943 | 36.51 (32.05) | 58.28 | +0.0092 | 2.886 | 5.739 | 45.58 (31.24) | 54.47 | +0.0173 |
+| `zeroshot` | **03_2026_MDST-Dehaze** | 1.377 | 4.618 | 25.30 (21.20) | 57.98 | +0.0136 | 1.643 | 5.232 | 35.29 (24.83) | 53.92 | +0.0312 |
+| `zeroshot` | **04_2025_CoA** | 1.273 | 4.421 | 27.34 (23.69) | 58.14 | +0.0988 | 1.168 | 4.705 | 33.80 (21.95) | 52.53 | +0.0545 |
 | `ours` | **Ours_Base** | 2.382 | 5.074 | 30.64 (27.55) | 58.02 | +0.0050 | 2.288 | 5.466 | 35.09 (23.22) | 54.22 | -0.0003 |
 | `ours` | **Ours_LoRA** | 1.397 | 4.261 | 28.35 (23.08) | 60.82 | +0.0069 | 1.445 | 4.568 | 36.13 (20.57) | 56.28 | +0.0024 |
 
@@ -16,6 +20,10 @@ All metrics use the single decoupled evaluator `eval_unified_png.py` (`pyiqa 0.1
 
 | Track | Model | M6.1 PSNR↑ | M6.1 SSIM↑ | M6.1 LPIPS↓ | M6.1 `idPSNR`↑ | OWH Mist | OWH Mod | OWH Dense | OWH Macro PSNR↑ |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `zeroshot` | **01_2026_BiLaLoRA** | 16.55 | 0.7921 | 0.2493 | 18.73 | — | — | — | — |
+| `zeroshot` | **02_2026_StarIR** | 16.51 | 0.8220 | 0.2502 | 26.51 | — | — | — | — |
+| `zeroshot` | **03_2026_MDST-Dehaze** | 15.16 | 0.7815 | 0.2726 | 21.42 | — | — | — | — |
+| `zeroshot` | **04_2025_CoA** | 17.30 | 0.8397 | 0.2578 | 16.97 | — | — | — | — |
 | `ours` | **Ours_Base** | 26.01 | 0.9457 | 0.0736 | 37.96 | — | — | — | — |
 | `ours` | **Ours_LoRA** | 22.04 | 0.8860 | 0.1358 | — | — | — | — | — |
 
@@ -39,6 +47,11 @@ All metrics use the single decoupled evaluator `eval_unified_png.py` (`pyiqa 0.1
 
 | Model | GPU | Params (M) | Latency (ms) | FPS | Peak VRAM (MB) |
 |---|---|---:|---:|---:|---:|
+| **01_2026_BiLaLoRA** | NVIDIA GeForce RTX 3090 | 3.764 | 26.29 | 38.04 | 311.8 |
+| **02_2026_StarIR** | NVIDIA GeForce RTX 3090 | 8.816 | 184.09 | 5.43 | 1368.7 |
+| **03_2026_MDST-Dehaze** | NVIDIA GeForce RTX 3090 | 1.721 | 17.37 | 57.57 | 413.6 |
+| **04_2025_CoA** | NVIDIA GeForce RTX 3090 | 1.686 | 9.55 | 104.68 | 107.5 |
+| **05_2025_MB-TaylorFormerV2** | NVIDIA GeForce RTX 3090 | 2.629 | 625.99 | 1.60 | 1894.2 |
 | **08_2024_DEA-Net** | NVIDIA GeForce RTX 3090 | 3.653 | 26.17 | 38.21 | 300.2 |
 | **Ours_Base_Folded** | NVIDIA GeForce RTX 3090 | 4.648 | 39.42 | 25.37 | — |
 | **Ours_LoRA_Merged** | NVIDIA GeForce RTX 3090 | 4.928 | 40.43 | 24.74 | — |

@@ -1,0 +1,14 @@
+{
+  "model_id": "01_2026_BiLaLoRA",
+  "arm": "01_2026_BiLaLoRA",
+  "gpu": "NVIDIA GeForce RTX 3090",
+  "input_hw": [
+    512,
+    512
+  ],
+  "precision": "strict_fp32",
+  "params_M": 3.764,
+  "latency_512_ms": 26.29,
+  "fps_512": 38.04,
+  "peak_vram_512_MB": 311.8
+}

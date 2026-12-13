@@ -11,6 +11,7 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import subprocess
@@ -35,7 +36,7 @@ MODEL_SPECS: Dict[str, dict] = {
     "02_2026_StarIR":          {"cwd": "02_2026_StarIR",          "pad_mult": 32, "bgr": False, "tile": 1024, "max_px": 2_500_000},
     "03_2026_MDST-Dehaze":     {"cwd": "03_2026_MDST-Dehaze",     "pad_mult": 16, "bgr": False, "tile": 1024, "max_px": 3_500_000},
     "04_2025_CoA":             {"cwd": "04_2025_CoA",             "pad_mult": 16, "bgr": False, "tile": 1024, "max_px": 3_500_000},
-    "05_2025_MB-TaylorFormerV2":{"cwd": "05_2025_MB-TaylorFormerV2","pad_mult": 8, "bgr": False, "tile": 1024, "max_px": 2_200_000},
+    "05_2025_MB-TaylorFormerV2":{"cwd": "05_2025_MB-TaylorFormerV2","pad_mult": 8, "bgr": False, "tile": 768, "max_px": 1_200_000},
     "06_2025_WDMamba":         {"cwd": "06_2025_WDMamba",         "pad_mult": 8,  "bgr": False, "tile": 1024, "max_px": 2_500_000},
     "07_2025_ASTv2":           {"cwd": "07_2025_ASTv2",           "pad_mult": 16, "bgr": False, "tile": 512,  "max_px": 1_200_000},
     "08_2024_DEA-Net":         {"cwd": "08_2024_DEA-Net/code",    "pad_mult": 4,  "bgr": False, "tile": 1024, "max_px": 3_500_000},
@@ -318,39 +319,81 @@ def profile_efficiency(model_id: str, arm: str, nparam_m: float, fwd, device: to
     return res
 
 
+def _resolve_ckpt(p: Optional[str]) -> Optional[str]:
+    if not p or p.lower() == "none":
+        return p
+    return str(Path(p).resolve())
+
+
 def run_single(args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     spec = MODEL_SPECS[args.model]
     arm = args.arm or args.model
-    nparam_m, fwd = build_model_and_forward(args.model, device, ckpt=args.ckpt, ckpt2=args.ckpt2)
+    ckpt_abs = _resolve_ckpt(args.ckpt)
+    ckpt2_abs = _resolve_ckpt(args.ckpt2)
 
-    if args.profile_efficiency:
-        profile_efficiency(args.model, arm, nparam_m, fwd, device)
+    eff_json = REPO_ROOT / "benchmark_results" / "efficiency" / f"{arm}.json"
+    need_eff = bool(args.profile_efficiency) and not (args.skip_existing and eff_json.is_file())
 
+    split_plan = []
+    need_infer = False
     for split_id in args.splits:
         _, items = load_split(split_id)
         if args.max_images > 0:
             items = items[: args.max_images]
         out_dir = REPO_ROOT / "outputs" / "benchmark_v2" / "png" / args.track / arm / split_id
         out_dir.mkdir(parents=True, exist_ok=True)
-        t0 = time.time()
-        skipped = 0
-        for i, it in enumerate(items):
-            dst = out_dir / f"{it['name']}.png"
-            if args.skip_existing and dst.is_file():
-                skipped += 1
-                continue
-            bgr = cv2.imread(it["lq"], cv2.IMREAD_COLOR)
-            if bgr is None:
-                raise RuntimeError(f"Failed to read {it['lq']}")
-            rgb_u8 = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            out_rgb = infer_image(fwd, rgb_u8, device, spec)
-            cv2.imwrite(str(dst), cv2.cvtColor(out_rgb, cv2.COLOR_RGB2BGR))
-            if (i + 1) % 100 == 0 or (i + 1) == len(items):
-                dt = max(time.time() - t0, 1e-6)
-                print(f"  [INFER {args.track}/{arm} | {split_id}] {i+1}/{len(items)} ({(i+1-skipped)/dt:.2f} img/s, skip={skipped})", flush=True)
+        missing = 0
+        for it in items:
+            if not (args.skip_existing and (out_dir / f"{it['name']}.png").is_file()):
+                missing += 1
+        if missing > 0:
+            need_infer = True
+        split_plan.append((split_id, items, out_dir))
 
-        if not args.no_eval and args.max_images == 0:
+    # Stage 1: Model loading + optional efficiency profiling + all PNG inference
+    if need_eff or need_infer:
+        nparam_m, fwd = build_model_and_forward(args.model, device, ckpt=ckpt_abs, ckpt2=ckpt2_abs)
+        if need_eff:
+            profile_efficiency(args.model, arm, nparam_m, fwd, device)
+            torch.cuda.empty_cache()
+        elif args.profile_efficiency:
+            print(f"[EFFICIENCY SKIP] {eff_json} exists.", flush=True)
+
+        if need_infer:
+            for split_id, items, out_dir in split_plan:
+                t0 = time.time()
+                skipped = 0
+                for i, it in enumerate(items):
+                    dst = out_dir / f"{it['name']}.png"
+                    if args.skip_existing and dst.is_file():
+                        skipped += 1
+                        continue
+                    bgr = cv2.imread(it["lq"], cv2.IMREAD_COLOR)
+                    if bgr is None:
+                        raise RuntimeError(f"Failed to read {it['lq']}")
+                    rgb_u8 = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                    out_rgb = infer_image(fwd, rgb_u8, device, spec)
+                    cv2.imwrite(str(dst), cv2.cvtColor(out_rgb, cv2.COLOR_RGB2BGR))
+                    if rgb_u8.shape[0] * rgb_u8.shape[1] > 1_200_000:
+                        torch.cuda.empty_cache()
+                    if (i + 1) % 100 == 0 or (i + 1) == len(items):
+                        dt = max(time.time() - t0, 1e-6)
+                        print(f"  [INFER {args.track}/{arm} | {split_id}] {i+1}/{len(items)} ({(i+1-skipped)/dt:.2f} img/s, skip={skipped})", flush=True)
+                torch.cuda.empty_cache()
+
+        # Release model & CUDA allocator cache completely before spawning eval subprocesses
+        del fwd
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        os.chdir(REPO_ROOT)
+    else:
+        print(f"[INFER/EFF SKIP] All PNGs & efficiency cached for {args.track}/{arm}.", flush=True)
+
+    # Stage 2: Decoupled unified evaluation (clean GPU memory)
+    if not args.no_eval and args.max_images == 0:
+        for split_id, _, out_dir in split_plan:
             eval_json = REPO_ROOT / "benchmark_results" / args.track / f"{arm}__{split_id}.json"
             if args.skip_existing and eval_json.is_file():
                 print(f"  [EVAL SKIP] {eval_json} exists.", flush=True)

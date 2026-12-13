@@ -1,0 +1,14 @@
+{
+  "model_id": "03_2026_MDST-Dehaze",
+  "arm": "03_2026_MDST-Dehaze",
+  "gpu": "NVIDIA GeForce RTX 3090",
+  "input_hw": [
+    512,
+    512
+  ],
+  "precision": "strict_fp32",
+  "params_M": 1.721,
+  "latency_512_ms": 17.37,
+  "fps_512": 57.57,
+  "peak_vram_512_MB": 413.6
+}

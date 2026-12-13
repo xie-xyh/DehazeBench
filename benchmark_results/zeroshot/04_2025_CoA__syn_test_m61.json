@@ -1,0 +1,48 @@
+{
+  "track": "zeroshot",
+  "arm": "04_2025_CoA",
+  "split": "syn_test_m61",
+  "n": 583,
+  "protocol": "unified_png_v2_rgb_cb0",
+  "elapsed_sec": 60.4,
+  "means": {
+    "psnr": 17.2984,
+    "ssim": 0.8397,
+    "lpips": 0.2578,
+    "id_psnr": 16.9698,
+    "id_ssim": 0.882,
+    "id_count": 8
+  },
+  "by_regime": {
+    "dense_seafog": {
+      "n": 157,
+      "psnr": 17.1332,
+      "ssim": 0.8264,
+      "lpips": 0.2851
+    },
+    "heavy_whiteout": {
+      "n": 105,
+      "psnr": 15.166,
+      "ssim": 0.7687,
+      "lpips": 0.3976
+    },
+    "light_mist": {
+      "n": 93,
+      "psnr": 18.9094,
+      "ssim": 0.8814,
+      "lpips": 0.1776
+    },
+    "moderate_haze": {
+      "n": 205,
+      "psnr": 17.6048,
+      "ssim": 0.861,
+      "lpips": 0.2139
+    },
+    "near_clear_guard": {
+      "n": 23,
+      "psnr": 18.915,
+      "ssim": 0.8966,
+      "lpips": 0.1503
+    }
+  }
+}

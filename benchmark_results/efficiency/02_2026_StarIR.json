@@ -1,0 +1,14 @@
+{
+  "model_id": "02_2026_StarIR",
+  "arm": "02_2026_StarIR",
+  "gpu": "NVIDIA GeForce RTX 3090",
+  "input_hw": [
+    512,
+    512
+  ],
+  "precision": "strict_fp32",
+  "params_M": 8.816,
+  "latency_512_ms": 184.09,
+  "fps_512": 5.43,
+  "peak_vram_512_MB": 1368.7
+}
