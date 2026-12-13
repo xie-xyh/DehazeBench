@@ -1,0 +1,40 @@
+{
+  "track": "zeroshot",
+  "arm": "08_2024_DEA-Net",
+  "split": "owh_real_test",
+  "n": 500,
+  "protocol": "unified_png_v2_pyiqa0116_pyfade100",
+  "elapsed_sec": 366.4,
+  "means": {
+    "fade": 3.2676,
+    "niqe": 5.4137,
+    "brisque": 39.1542,
+    "niqe_640w": 6.1025,
+    "brisque_640w": 28.3028,
+    "musiq": 53.62,
+    "maniqa": 0.3829,
+    "clipiqa": 0.4404,
+    "dL1_vs_hazy": 0.0555,
+    "dY_mean": -0.0551,
+    "y_std": 0.155,
+    "dcp_mean": 0.463,
+    "dcp_drop": 0.0687,
+    "dark_clip_pct": 0.0793,
+    "bright_clip_pct": 0.3699,
+    "sat_mean": 0.1556,
+    "smooth_hf": 2.8009,
+    "sky_b_minus_r": 0.0724,
+    "sky_b_minus_r_delta": 0.0126
+  },
+  "by_source": {
+    "owh_real_test": {
+      "n": 500,
+      "fade": 3.268,
+      "niqe": 5.414,
+      "brisque": 39.15,
+      "brisque_640w": 28.3,
+      "musiq": 53.62,
+      "sky_dBR": 0.0126
+    }
+  }
+}

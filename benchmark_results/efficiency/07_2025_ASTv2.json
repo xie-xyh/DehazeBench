@@ -1,0 +1,14 @@
+{
+  "model_id": "07_2025_ASTv2",
+  "arm": "07_2025_ASTv2",
+  "gpu": "NVIDIA GeForce RTX 3090",
+  "input_hw": [
+    512,
+    512
+  ],
+  "precision": "strict_fp32",
+  "params_M": 13.25,
+  "latency_512_ms": 595.84,
+  "fps_512": 1.68,
+  "peak_vram_512_MB": 2403.7
+}

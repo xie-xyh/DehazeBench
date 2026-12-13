@@ -1,0 +1,48 @@
+{
+  "track": "zeroshot",
+  "arm": "08_2024_DEA-Net",
+  "split": "syn_test_m61",
+  "n": 583,
+  "protocol": "unified_png_v2_rgb_cb0",
+  "elapsed_sec": 84.5,
+  "means": {
+    "psnr": 16.3878,
+    "ssim": 0.8143,
+    "lpips": 0.2386,
+    "id_psnr": 31.4071,
+    "id_ssim": 0.9894,
+    "id_count": 8
+  },
+  "by_regime": {
+    "dense_seafog": {
+      "n": 157,
+      "psnr": 13.0244,
+      "ssim": 0.7354,
+      "lpips": 0.3262
+    },
+    "heavy_whiteout": {
+      "n": 105,
+      "psnr": 11.2482,
+      "ssim": 0.6516,
+      "lpips": 0.4806
+    },
+    "light_mist": {
+      "n": 93,
+      "psnr": 21.5729,
+      "ssim": 0.9455,
+      "lpips": 0.064
+    },
+    "moderate_haze": {
+      "n": 205,
+      "psnr": 17.4539,
+      "ssim": 0.8786,
+      "lpips": 0.1528
+    },
+    "near_clear_guard": {
+      "n": 23,
+      "psnr": 32.3422,
+      "ssim": 0.9912,
+      "lpips": 0.0078
+    }
+  }
+}

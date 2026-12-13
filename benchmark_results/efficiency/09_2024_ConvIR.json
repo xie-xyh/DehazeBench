@@ -1,0 +1,14 @@
+{
+  "model_id": "09_2024_ConvIR",
+  "arm": "09_2024_ConvIR",
+  "gpu": "NVIDIA GeForce RTX 3090",
+  "input_hw": [
+    512,
+    512
+  ],
+  "precision": "strict_fp32",
+  "params_M": 8.631,
+  "latency_512_ms": 60.27,
+  "fps_512": 16.59,
+  "peak_vram_512_MB": 448.6
+}

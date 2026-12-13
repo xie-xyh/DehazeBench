@@ -1,0 +1,14 @@
+{
+  "model_id": "10_2024_CORUN-Colabator",
+  "arm": "10_2024_CORUN-Colabator",
+  "gpu": "NVIDIA GeForce RTX 3090",
+  "input_hw": [
+    512,
+    512
+  ],
+  "precision": "strict_fp32",
+  "params_M": 18.674,
+  "latency_512_ms": 488.09,
+  "fps_512": 2.05,
+  "peak_vram_512_MB": 3862.6
+}

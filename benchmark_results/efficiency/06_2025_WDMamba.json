@@ -1,0 +1,14 @@
+{
+  "model_id": "06_2025_WDMamba",
+  "arm": "06_2025_WDMamba",
+  "gpu": "NVIDIA GeForce RTX 3090",
+  "input_hw": [
+    512,
+    512
+  ],
+  "precision": "strict_fp32",
+  "params_M": 11.254,
+  "latency_512_ms": 59.99,
+  "fps_512": 16.67,
+  "peak_vram_512_MB": 288.0
+}
