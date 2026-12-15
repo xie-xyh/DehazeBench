@@ -1,0 +1,48 @@
+{
+  "track": "retrained",
+  "arm": "08_DEANet_m61",
+  "split": "syn_test_m61",
+  "n": 583,
+  "protocol": "unified_png_v2_rgb_cb0",
+  "elapsed_sec": 74.2,
+  "means": {
+    "psnr": 25.1354,
+    "ssim": 0.9359,
+    "lpips": 0.0894,
+    "id_psnr": 36.6306,
+    "id_ssim": 0.9775,
+    "id_count": 8
+  },
+  "by_regime": {
+    "dense_seafog": {
+      "n": 157,
+      "psnr": 23.5542,
+      "ssim": 0.9256,
+      "lpips": 0.1056
+    },
+    "heavy_whiteout": {
+      "n": 105,
+      "psnr": 21.3111,
+      "ssim": 0.8766,
+      "lpips": 0.1817
+    },
+    "light_mist": {
+      "n": 93,
+      "psnr": 28.1863,
+      "ssim": 0.9674,
+      "lpips": 0.0387
+    },
+    "moderate_haze": {
+      "n": 205,
+      "psnr": 25.7291,
+      "ssim": 0.9548,
+      "lpips": 0.0612
+    },
+    "near_clear_guard": {
+      "n": 23,
+      "psnr": 35.7602,
+      "ssim": 0.9817,
+      "lpips": 0.0151
+    }
+  }
+}
