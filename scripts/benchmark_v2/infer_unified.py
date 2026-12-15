@@ -143,7 +143,9 @@ def build_model_and_forward(
         return nparam, fwd
 
     if model_id == "05_2025_MB-TaylorFormerV2":
+        import types
         import yaml
+        sys.modules.setdefault("thop", types.SimpleNamespace(profile=None))
         from basicsr.models.archs.MB_TaylorFormerV2 import MB_TaylorFormer
 
         cfg = yaml.safe_load(open("Dehazing/Options/MB-TaylorFormerV2-B.yml", "r"))
