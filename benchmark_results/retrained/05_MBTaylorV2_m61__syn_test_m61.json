@@ -1,0 +1,48 @@
+{
+  "track": "retrained",
+  "arm": "05_MBTaylorV2_m61",
+  "split": "syn_test_m61",
+  "n": 583,
+  "protocol": "unified_png_v2_rgb_cb0",
+  "elapsed_sec": 193.7,
+  "means": {
+    "psnr": 23.5948,
+    "ssim": 0.9344,
+    "lpips": 0.1111,
+    "id_psnr": 42.9198,
+    "id_ssim": 0.9893,
+    "id_count": 8
+  },
+  "by_regime": {
+    "dense_seafog": {
+      "n": 157,
+      "psnr": 21.4386,
+      "ssim": 0.921,
+      "lpips": 0.132
+    },
+    "heavy_whiteout": {
+      "n": 105,
+      "psnr": 19.3695,
+      "ssim": 0.8687,
+      "lpips": 0.241
+    },
+    "light_mist": {
+      "n": 93,
+      "psnr": 27.1398,
+      "ssim": 0.9713,
+      "lpips": 0.0407
+    },
+    "moderate_haze": {
+      "n": 205,
+      "psnr": 24.2506,
+      "ssim": 0.9556,
+      "lpips": 0.0718
+    },
+    "near_clear_guard": {
+      "n": 23,
+      "psnr": 37.4232,
+      "ssim": 0.9895,
+      "lpips": 0.0102
+    }
+  }
+}
