@@ -1,0 +1,19 @@
+{
+  "track": "retrained",
+  "arm": "06_WDMamba_m61",
+  "split": "real_test",
+  "n": 133,
+  "means": {
+    "fid_mhv2": 81.0926,
+    "kid_mhv2": 10.5711,
+    "fid_dinov2_mhv2": 1313.7328,
+    "kid_dinov2_mhv2": 701.9829,
+    "liqe": 2.3062,
+    "topiq_nr": 0.444,
+    "clipiqa+": 0.5532,
+    "qualiclip+": 0.5604,
+    "arniqa": 0.547,
+    "hyperiqa": 0.4307,
+    "tres": 60.8036
+  }
+}

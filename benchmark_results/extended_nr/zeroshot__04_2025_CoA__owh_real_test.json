@@ -1,0 +1,23 @@
+{
+  "track": "zeroshot",
+  "arm": "04_2025_CoA",
+  "split": "owh_real_test",
+  "n": 500,
+  "means": {
+    "fid_mhv2": 93.7138,
+    "kid_mhv2": 38.6687,
+    "fid_owh": 89.5737,
+    "kid_owh": 50.5715,
+    "fid_dinov2_mhv2": 1476.0319,
+    "kid_dinov2_mhv2": 2200.4131,
+    "fid_dinov2_owh": 1540.4916,
+    "kid_dinov2_owh": 3883.7291,
+    "liqe": 1.6132,
+    "topiq_nr": 0.3821,
+    "clipiqa+": 0.4445,
+    "qualiclip+": 0.4957,
+    "arniqa": 0.5321,
+    "hyperiqa": 0.3952,
+    "tres": 54.0806
+  }
+}

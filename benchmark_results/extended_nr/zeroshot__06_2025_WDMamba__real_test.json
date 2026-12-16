@@ -1,0 +1,19 @@
+{
+  "track": "zeroshot",
+  "arm": "06_2025_WDMamba",
+  "split": "real_test",
+  "n": 133,
+  "means": {
+    "fid_mhv2": 81.2129,
+    "kid_mhv2": 10.1072,
+    "fid_dinov2_mhv2": 1310.4003,
+    "kid_dinov2_mhv2": 780.4128,
+    "liqe": 2.4672,
+    "topiq_nr": 0.4624,
+    "clipiqa+": 0.5753,
+    "qualiclip+": 0.5745,
+    "arniqa": 0.5663,
+    "hyperiqa": 0.4645,
+    "tres": 63.5833
+  }
+}

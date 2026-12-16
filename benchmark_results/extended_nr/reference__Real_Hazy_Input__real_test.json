@@ -1,0 +1,19 @@
+{
+  "track": "reference",
+  "arm": "Real_Hazy_Input",
+  "split": "real_test",
+  "n": 133,
+  "means": {
+    "fid_mhv2": 81.0266,
+    "kid_mhv2": 10.0329,
+    "fid_dinov2_mhv2": 1307.9594,
+    "kid_dinov2_mhv2": 713.2794,
+    "liqe": 2.2413,
+    "topiq_nr": 0.4464,
+    "clipiqa+": 0.5379,
+    "qualiclip+": 0.5538,
+    "arniqa": 0.5578,
+    "hyperiqa": 0.4562,
+    "tres": 61.5498
+  }
+}

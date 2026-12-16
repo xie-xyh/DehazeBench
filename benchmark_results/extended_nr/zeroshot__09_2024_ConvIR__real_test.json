@@ -1,0 +1,19 @@
+{
+  "track": "zeroshot",
+  "arm": "09_2024_ConvIR",
+  "split": "real_test",
+  "n": 133,
+  "means": {
+    "fid_mhv2": 81.3987,
+    "kid_mhv2": 10.0838,
+    "fid_dinov2_mhv2": 1311.1522,
+    "kid_dinov2_mhv2": 724.3342,
+    "liqe": 2.3391,
+    "topiq_nr": 0.4517,
+    "clipiqa+": 0.5538,
+    "qualiclip+": 0.5611,
+    "arniqa": 0.5654,
+    "hyperiqa": 0.4526,
+    "tres": 62.0415
+  }
+}

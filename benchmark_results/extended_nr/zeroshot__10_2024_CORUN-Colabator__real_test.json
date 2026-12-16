@@ -1,0 +1,19 @@
+{
+  "track": "zeroshot",
+  "arm": "10_2024_CORUN-Colabator",
+  "split": "real_test",
+  "n": 133,
+  "means": {
+    "fid_mhv2": 83.5027,
+    "kid_mhv2": 10.9041,
+    "fid_dinov2_mhv2": 1356.9862,
+    "kid_dinov2_mhv2": 908.2542,
+    "liqe": 3.0969,
+    "topiq_nr": 0.6026,
+    "clipiqa+": 0.5557,
+    "qualiclip+": 0.5524,
+    "arniqa": 0.701,
+    "hyperiqa": 0.6037,
+    "tres": 79.4272
+  }
+}

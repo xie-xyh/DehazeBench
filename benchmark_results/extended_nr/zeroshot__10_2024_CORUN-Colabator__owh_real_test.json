@@ -1,0 +1,23 @@
+{
+  "track": "zeroshot",
+  "arm": "10_2024_CORUN-Colabator",
+  "split": "owh_real_test",
+  "n": 500,
+  "means": {
+    "fid_mhv2": 83.2826,
+    "kid_mhv2": 24.4914,
+    "fid_owh": 84.1437,
+    "kid_owh": 40.8686,
+    "fid_dinov2_mhv2": 1384.421,
+    "kid_dinov2_mhv2": 1868.9856,
+    "fid_dinov2_owh": 1448.5203,
+    "kid_dinov2_owh": 3470.2919,
+    "liqe": 2.67,
+    "topiq_nr": 0.5748,
+    "clipiqa+": 0.5417,
+    "qualiclip+": 0.5372,
+    "arniqa": 0.6704,
+    "hyperiqa": 0.5808,
+    "tres": 76.9859
+  }
+}

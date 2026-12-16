@@ -1,0 +1,19 @@
+{
+  "track": "zeroshot",
+  "arm": "08_2024_DEA-Net",
+  "split": "real_test",
+  "n": 133,
+  "means": {
+    "fid_mhv2": 82.1682,
+    "kid_mhv2": 10.1735,
+    "fid_dinov2_mhv2": 1314.1677,
+    "kid_dinov2_mhv2": 742.8185,
+    "liqe": 2.3014,
+    "topiq_nr": 0.453,
+    "clipiqa+": 0.5441,
+    "qualiclip+": 0.546,
+    "arniqa": 0.5654,
+    "hyperiqa": 0.4485,
+    "tres": 62.3784
+  }
+}

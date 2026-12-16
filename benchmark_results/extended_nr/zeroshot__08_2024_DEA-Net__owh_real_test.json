@@ -1,0 +1,23 @@
+{
+  "track": "zeroshot",
+  "arm": "08_2024_DEA-Net",
+  "split": "owh_real_test",
+  "n": 500,
+  "means": {
+    "fid_mhv2": 82.3105,
+    "kid_mhv2": 24.2337,
+    "fid_owh": 77.7739,
+    "kid_owh": 34.7316,
+    "fid_dinov2_mhv2": 1326.007,
+    "kid_dinov2_mhv2": 1707.6226,
+    "fid_dinov2_owh": 1334.0759,
+    "kid_dinov2_owh": 2891.2982,
+    "liqe": 1.8329,
+    "topiq_nr": 0.4301,
+    "clipiqa+": 0.502,
+    "qualiclip+": 0.5206,
+    "arniqa": 0.5248,
+    "hyperiqa": 0.4321,
+    "tres": 60.2862
+  }
+}

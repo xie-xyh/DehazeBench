@@ -1,0 +1,20 @@
+{
+  "track": "reference",
+  "arm": "Real_Hazy_Input",
+  "split": "owh_real_test",
+  "n": 500,
+  "means": {
+    "fade": 4.3716,
+    "y_mean": 0.6011,
+    "y_std": 0.1329,
+    "dcp_mean": 0.5702,
+    "sky_b_minus_r": 0.0598,
+    "niqe": 5.9879,
+    "brisque": 47.5701,
+    "niqe_640w": 6.5141,
+    "brisque_640w": 33.7242,
+    "musiq": 53.239,
+    "maniqa": 0.3899,
+    "clipiqa": 0.4863
+  }
+}

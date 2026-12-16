@@ -1,0 +1,19 @@
+{
+  "track": "retrained",
+  "arm": "08_DEANet_m61",
+  "split": "real_test",
+  "n": 133,
+  "means": {
+    "fid_mhv2": 81.4529,
+    "kid_mhv2": 11.0614,
+    "fid_dinov2_mhv2": 1316.3027,
+    "kid_dinov2_mhv2": 740.4338,
+    "liqe": 2.3772,
+    "topiq_nr": 0.4425,
+    "clipiqa+": 0.4831,
+    "qualiclip+": 0.5109,
+    "arniqa": 0.5876,
+    "hyperiqa": 0.4668,
+    "tres": 64.3978
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "track": "zeroshot",
+  "arm": "02_2026_StarIR",
+  "split": "real_test",
+  "n": 133,
+  "means": {
+    "fid_mhv2": 81.5269,
+    "kid_mhv2": 10.294,
+    "fid_dinov2_mhv2": 1313.1379,
+    "kid_dinov2_mhv2": 722.4176,
+    "liqe": 2.4157,
+    "topiq_nr": 0.4604,
+    "clipiqa+": 0.5722,
+    "qualiclip+": 0.5709,
+    "arniqa": 0.5693,
+    "hyperiqa": 0.4566,
+    "tres": 62.8211
+  }
+}

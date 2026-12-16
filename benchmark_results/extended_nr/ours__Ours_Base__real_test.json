@@ -1,0 +1,19 @@
+{
+  "track": "ours",
+  "arm": "Ours_Base",
+  "split": "real_test",
+  "n": 133,
+  "means": {
+    "fid_mhv2": 80.2044,
+    "kid_mhv2": 10.3884,
+    "fid_dinov2_mhv2": 1314.0505,
+    "kid_dinov2_mhv2": 747.6259,
+    "liqe": 2.392,
+    "topiq_nr": 0.4388,
+    "clipiqa+": 0.5323,
+    "qualiclip+": 0.5496,
+    "arniqa": 0.6085,
+    "hyperiqa": 0.4654,
+    "tres": 62.2918
+  }
+}

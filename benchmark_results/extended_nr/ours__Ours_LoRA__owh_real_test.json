@@ -1,0 +1,23 @@
+{
+  "track": "ours",
+  "arm": "Ours_LoRA",
+  "split": "owh_real_test",
+  "n": 500,
+  "means": {
+    "fid_mhv2": 77.0364,
+    "kid_mhv2": 20.7691,
+    "fid_owh": 74.968,
+    "kid_owh": 34.2925,
+    "fid_dinov2_mhv2": 1332.9899,
+    "kid_dinov2_mhv2": 1722.9173,
+    "fid_dinov2_owh": 1392.1071,
+    "kid_dinov2_owh": 3194.7288,
+    "liqe": 1.9319,
+    "topiq_nr": 0.4457,
+    "clipiqa+": 0.467,
+    "qualiclip+": 0.5091,
+    "arniqa": 0.4828,
+    "hyperiqa": 0.3991,
+    "tres": 64.5539
+  }
+}

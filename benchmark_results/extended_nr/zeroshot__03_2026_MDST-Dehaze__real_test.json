@@ -1,0 +1,19 @@
+{
+  "track": "zeroshot",
+  "arm": "03_2026_MDST-Dehaze",
+  "split": "real_test",
+  "n": 133,
+  "means": {
+    "fid_mhv2": 83.8016,
+    "kid_mhv2": 11.5462,
+    "fid_dinov2_mhv2": 1359.3188,
+    "kid_dinov2_mhv2": 843.372,
+    "liqe": 2.3491,
+    "topiq_nr": 0.4652,
+    "clipiqa+": 0.489,
+    "qualiclip+": 0.5157,
+    "arniqa": 0.5715,
+    "hyperiqa": 0.4469,
+    "tres": 63.3448
+  }
+}

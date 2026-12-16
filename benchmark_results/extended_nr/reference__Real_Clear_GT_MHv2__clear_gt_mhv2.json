@@ -1,0 +1,15 @@
+{
+  "track": "reference",
+  "arm": "Real_Clear_GT_MHv2",
+  "split": "clear_gt_mhv2",
+  "n": 583,
+  "means": {
+    "liqe": 3.2967,
+    "topiq_nr": 0.5252,
+    "clipiqa+": 0.6286,
+    "qualiclip+": 0.6208,
+    "arniqa": 0.6094,
+    "hyperiqa": 0.5262,
+    "tres": 71.1702
+  }
+}

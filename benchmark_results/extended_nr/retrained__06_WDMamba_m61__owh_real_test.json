@@ -1,0 +1,23 @@
+{
+  "track": "retrained",
+  "arm": "06_WDMamba_m61",
+  "split": "owh_real_test",
+  "n": 500,
+  "means": {
+    "fid_mhv2": 80.2318,
+    "kid_mhv2": 23.1049,
+    "fid_owh": 75.1754,
+    "kid_owh": 32.748,
+    "fid_dinov2_mhv2": 1348.1189,
+    "kid_dinov2_mhv2": 1771.9465,
+    "fid_dinov2_owh": 1383.5446,
+    "kid_dinov2_owh": 3114.2519,
+    "liqe": 1.782,
+    "topiq_nr": 0.4199,
+    "clipiqa+": 0.5101,
+    "qualiclip+": 0.5323,
+    "arniqa": 0.5049,
+    "hyperiqa": 0.3984,
+    "tres": 58.5491
+  }
+}

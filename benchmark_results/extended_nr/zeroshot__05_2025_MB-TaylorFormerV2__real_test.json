@@ -1,0 +1,19 @@
+{
+  "track": "zeroshot",
+  "arm": "05_2025_MB-TaylorFormerV2",
+  "split": "real_test",
+  "n": 133,
+  "means": {
+    "fid_mhv2": 83.1355,
+    "kid_mhv2": 10.3971,
+    "fid_dinov2_mhv2": 1316.2012,
+    "kid_dinov2_mhv2": 735.9674,
+    "liqe": 2.2856,
+    "topiq_nr": 0.4512,
+    "clipiqa+": 0.5424,
+    "qualiclip+": 0.5503,
+    "arniqa": 0.5628,
+    "hyperiqa": 0.4527,
+    "tres": 62.3821
+  }
+}

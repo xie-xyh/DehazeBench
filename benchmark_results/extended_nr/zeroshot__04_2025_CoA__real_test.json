@@ -1,0 +1,19 @@
+{
+  "track": "zeroshot",
+  "arm": "04_2025_CoA",
+  "split": "real_test",
+  "n": 133,
+  "means": {
+    "fid_mhv2": 85.1883,
+    "kid_mhv2": 16.2054,
+    "fid_dinov2_mhv2": 1398.0577,
+    "kid_dinov2_mhv2": 997.0857,
+    "liqe": 2.1837,
+    "topiq_nr": 0.4185,
+    "clipiqa+": 0.5051,
+    "qualiclip+": 0.5342,
+    "arniqa": 0.5729,
+    "hyperiqa": 0.4478,
+    "tres": 61.2273
+  }
+}

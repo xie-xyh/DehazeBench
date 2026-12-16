@@ -1,0 +1,19 @@
+{
+  "track": "zeroshot",
+  "arm": "01_2026_BiLaLoRA",
+  "split": "real_test",
+  "n": 133,
+  "means": {
+    "fid_mhv2": 89.0199,
+    "kid_mhv2": 17.1208,
+    "fid_dinov2_mhv2": 1384.741,
+    "kid_dinov2_mhv2": 888.0892,
+    "liqe": 3.3131,
+    "topiq_nr": 0.5344,
+    "clipiqa+": 0.5975,
+    "qualiclip+": 0.5653,
+    "arniqa": 0.6486,
+    "hyperiqa": 0.6001,
+    "tres": 77.164
+  }
+}

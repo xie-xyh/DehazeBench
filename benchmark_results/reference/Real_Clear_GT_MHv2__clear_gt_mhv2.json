@@ -1,0 +1,20 @@
+{
+  "track": "reference",
+  "arm": "Real_Clear_GT_MHv2",
+  "split": "clear_gt_mhv2",
+  "n": 583,
+  "means": {
+    "fade": 1.2803,
+    "y_mean": 0.5413,
+    "y_std": 0.1975,
+    "dcp_mean": 0.4956,
+    "sky_b_minus_r": 0.0675,
+    "niqe": 4.2441,
+    "brisque": 29.1068,
+    "niqe_640w": 4.3186,
+    "brisque_640w": 22.5775,
+    "musiq": 63.4029,
+    "maniqa": 0.4245,
+    "clipiqa": 0.5571
+  }
+}
