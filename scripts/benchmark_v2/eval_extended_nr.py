@@ -30,10 +30,11 @@ sys.modules["facexlib.utils.face_restoration_helper"].FaceRestoreHelper = None
 
 import cv2
 import numpy as np
+import timm
 import torch
 import torch.hub as thub
 
-# Rewrite huggingface.co -> hf-mirror.com inside torch.hub and pyiqa downloaders
+# Rewrite huggingface.co -> hf-mirror.com inside torch.hub, pyiqa.utils, arch_util, and inception
 _orig_thub_dl = thub.download_url_to_file
 def _mirror_thub_dl(url, *args, **kwargs):
     if isinstance(url, str) and "huggingface.co" in url:
@@ -51,7 +52,13 @@ def _mirror_load_url(url, *args, **kwargs):
     return _orig_load_url(url, *args, **kwargs)
 _du.load_file_from_url = _mirror_load_url
 
-from pyiqa.archs import fid_arch
+from pyiqa.archs import arch_util as _au, inception as _inc, fid_arch
+if hasattr(_au, "load_file_from_url"):
+    _au.load_file_from_url = _mirror_load_url
+if hasattr(_inc, "load_file_from_url"):
+    _inc.load_file_from_url = _mirror_load_url
+if hasattr(_inc, "FID_WEIGHTS_URL") and "huggingface.co" in _inc.FID_WEIGHTS_URL:
+    _inc.FID_WEIGHTS_URL = _inc.FID_WEIGHTS_URL.replace("https://huggingface.co/", "https://hf-mirror.com/")
 
 THIS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = THIS_DIR.parents[1]
@@ -74,11 +81,41 @@ DEFAULT_NR_METRICS = [
 ]
 
 
+class _TimmDINOv2Wrapper(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.net = timm.create_model(
+            "vit_large_patch14_dinov2.lvd142m", pretrained=True, num_classes=0, img_size=224
+        ).eval()
+        self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+        self.test_img_size = (224, 224)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.to(torch.float32) / 255.0
+        x = (x - self.mean) / self.std
+        return self.net(x)
+
+
+def _build_fid_extractor(backbone: str, device: torch.device):
+    if backbone == "inceptionv3":
+        m = fid_arch.FID(dims=2048, backbone="inceptionv3").to(device).eval()
+        return m, m.test_img_size
+    elif backbone == "dinov2":
+        m = _TimmDINOv2Wrapper().to(device).eval()
+        return m, m.test_img_size
+    raise ValueError(backbone)
+
+
 def _cap_rgb_u8(rgb: np.ndarray) -> np.ndarray:
     h, w = rgb.shape[:2]
     if h * w > MAX_EVAL_PX:
         scale = math.sqrt(CAP_EVAL_PX / float(h * w))
-        rgb = cv2.resize(rgb, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+        rgb = cv2.resize(
+            rgb,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
     return rgb
 
 
@@ -103,7 +140,6 @@ def _find_pred_files(pred_dir: Path, split_id: str) -> List[str]:
     if str(pred_dir) == "__LQ_INPUT__":
         return [it["lq"] for it in items]
 
-    # Build fast lookup by stem
     by_stem: Dict[str, str] = {}
     for p in pred_dir.rglob("*"):
         if p.is_file() and p.suffix.lower() in IMG_EXTS:
@@ -121,10 +157,23 @@ def _find_pred_files(pred_dir: Path, split_id: str) -> List[str]:
     return out
 
 
-def _extract_fid_features(files: List[str], backbone: str, device: torch.device, batch_size: int = 32, num_workers: int = 4) -> np.ndarray:
-    m = fid_arch.FID(dims=2048, backbone=backbone).to(device).eval()
-    ds = fid_arch.ResizeDataset(files, mode="clean", size=m.test_img_size)
-    dl = torch.utils.data.DataLoader(ds, batch_size=batch_size, shuffle=False, drop_last=False, num_workers=num_workers)
+def _extract_fid_features(
+    files: List[str],
+    backbone: str,
+    device: torch.device,
+    batch_size: int = 32,
+    num_workers: int = 4,
+    extractor=None,
+) -> np.ndarray:
+    own = extractor is None
+    if own:
+        m, img_sz = _build_fid_extractor(backbone, device)
+    else:
+        m, img_sz = extractor
+    ds = fid_arch.ResizeDataset(files, mode="clean", size=img_sz)
+    dl = torch.utils.data.DataLoader(
+        ds, batch_size=batch_size, shuffle=False, drop_last=False, num_workers=num_workers
+    )
     feats = []
     with torch.inference_mode():
         for batch in dl:
@@ -133,11 +182,12 @@ def _extract_fid_features(files: List[str], backbone: str, device: torch.device,
                 f = m.model(batch.to(device), False, False)[0]
                 f = f.reshape(f.shape[0], f.shape[1])
             else:
-                f = m.model(batch.to(device))
+                f = m(batch.to(device))
             feats.append(f.detach().cpu().numpy())
-    del m
-    gc.collect()
-    torch.cuda.empty_cache()
+    if own:
+        del m
+        gc.collect()
+        torch.cuda.empty_cache()
     return np.concatenate(feats, axis=0)
 
 
@@ -168,24 +218,20 @@ def _save_json(p: Path, data: dict) -> None:
 
 
 def discover_jobs(host: str) -> List[Tuple[str, str, str, str]]:
-    """Return list of (track, arm, split, pred_dir_or_sentinel)."""
     jobs: List[Tuple[str, str, str, str]] = []
     png_root = REPO_ROOT / "outputs" / "benchmark_v2" / "png"
 
     if host == "d533":
-        # Reference anchors
         jobs.append(("reference", "Real_Hazy_Input", "real_test", "__LQ_INPUT__"))
         jobs.append(("reference", "Real_Hazy_Input", "owh_real_test", "__LQ_INPUT__"))
         jobs.append(("reference", "Real_Clear_GT_MHv2", "clear_gt_mhv2", "__CLEAR_GT__"))
 
-        # Ours
         dehazing_res = Path("/home/xieyuhang/Learn/dehazing/results")
         jobs.append(("ours", "Ours_Base", "real_test", str(dehazing_res / "base_result")))
         jobs.append(("ours", "Ours_Base", "owh_real_test", str(png_root / "ours" / "Ours_Base" / "owh_real_test")))
         jobs.append(("ours", "Ours_LoRA", "real_test", str(dehazing_res / "lora_result")))
         jobs.append(("ours", "Ours_LoRA", "owh_real_test", str(dehazing_res / "owh_real_result")))
 
-        # Track A: all 10 zeroshot
         zs_dir = png_root / "zeroshot"
         if zs_dir.is_dir():
             for ad in sorted(zs_dir.iterdir()):
@@ -195,7 +241,6 @@ def discover_jobs(host: str) -> List[Tuple[str, str, str, str]]:
                     if (ad / sp).is_dir():
                         jobs.append(("zeroshot", ad.name, sp, str(ad / sp)))
 
-        # Track B on d533 (06_WDMamba, 08_DEANet)
         rt_dir = png_root / "retrained"
         if rt_dir.is_dir():
             for ad in sorted(rt_dir.iterdir()):
@@ -225,7 +270,6 @@ def main():
     ap.add_argument("--host", choices=["d533", "hust"], required=True)
     ap.add_argument("--metrics", nargs="+", default=DEFAULT_NR_METRICS)
     ap.add_argument("--skip_fid", action="store_true")
-    ap.add_argument("--skip_existing", action="store_true", default=True)
     ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--num_workers", type=int, default=4)
     args = ap.parse_args()
@@ -235,14 +279,14 @@ def main():
     jobs = discover_jobs(args.host)
     print(f"[EXTENDED_NR host={args.host}] Discovered {len(jobs)} jobs on {torch.cuda.get_device_name(device)}", flush=True)
 
-    # Resolve file lists upfront
     resolved = []
     for track, arm, split, pdir in jobs:
         files = _find_pred_files(Path(pdir), split)
         jp = OUT_ROOT / f"{track}__{arm}__{split}.json"
         rec = _load_json(jp, track, arm, split, len(files))
+        n_ex = len(rec["means"])
         resolved.append((track, arm, split, files, jp, rec))
-        print(f"  - {track}/{arm}/{split}: N={len(files)} (existing keys={len(rec["means"])})", flush=True)
+        print(f"  - {track}/{arm}/{split}: N={len(files)} (existing keys={n_ex})", flush=True)
 
     # 1. Distribution-level metrics: FID & KID (Inception-v3 + DINOv2)
     if not args.skip_fid:
@@ -261,39 +305,35 @@ def main():
 
             t0 = time.time()
             print(f"\n=== Extracting {backbone} reference features ===", flush=True)
+            ext = _build_fid_extractor(backbone, device)
             mhv2_ref_files = _find_pred_files(Path("__CLEAR_GT__"), "clear_gt_mhv2")
-            ref_mhv2 = _extract_fid_features(mhv2_ref_files, backbone, device, batch_size=32, num_workers=args.num_workers)
+            ref_mhv2 = _extract_fid_features(
+                mhv2_ref_files, backbone, device, batch_size=32, num_workers=args.num_workers, extractor=ext
+            )
             print(f"  MHv2 Clear GT ({len(mhv2_ref_files)}): shape={ref_mhv2.shape} ({time.time()-t0:.1f}s)", flush=True)
 
-            need_owh_ref = any(r[2] == "owh_real_test" and ((not skip_existing) or (f"{tag}_owh" not in r[5]["means"])) for r in fid_jobs)
+            need_owh_ref = any(
+                r[2] == "owh_real_test" and ((not skip_existing) or (f"{tag}_owh" not in r[5]["means"]))
+                for r in fid_jobs
+            )
             ref_owh = None
             if need_owh_ref:
                 t1 = time.time()
                 owh_ref_files = _find_pred_files(Path("__CLEAR_GT__"), "clear_gt_owh")
-                ref_owh = _extract_fid_features(owh_ref_files, backbone, device, batch_size=32, num_workers=args.num_workers)
+                ref_owh = _extract_fid_features(
+                    owh_ref_files, backbone, device, batch_size=32, num_workers=args.num_workers, extractor=ext
+                )
                 print(f"  OWH Clear GT ({len(owh_ref_files)}): shape={ref_owh.shape} ({time.time()-t1:.1f}s)", flush=True)
 
-            # Keep backbone model loaded across all arms!
-            m = fid_arch.FID(dims=2048, backbone=backbone).to(device).eval()
             for track, arm, split, files, jp, rec in fid_jobs:
                 need_m = (not skip_existing) or (f"{tag}_mhv2" not in rec["means"])
                 need_o = (split == "owh_real_test") and ((not skip_existing) or (f"{tag}_owh" not in rec["means"]))
                 if not (need_m or need_o):
                     continue
                 tj = time.time()
-                ds = fid_arch.ResizeDataset(files, mode="clean", size=m.test_img_size)
-                dl = torch.utils.data.DataLoader(ds, batch_size=32, shuffle=False, drop_last=False, num_workers=args.num_workers)
-                fl = []
-                with torch.inference_mode():
-                    for batch in dl:
-                        if backbone == "inceptionv3":
-                            batch = (batch - 128.0) / 128.0
-                            f = m.model(batch.to(device), False, False)[0]
-                            f = f.reshape(f.shape[0], f.shape[1])
-                        else:
-                            f = m.model(batch.to(device))
-                        fl.append(f.detach().cpu().numpy())
-                feats = np.concatenate(fl, axis=0)
+                feats = _extract_fid_features(
+                    files, backbone, device, batch_size=32, num_workers=args.num_workers, extractor=ext
+                )
                 fm, km = _compute_fid_kid(feats, ref_mhv2)
                 rec["means"][f"{tag}_mhv2"] = fm
                 rec["means"][f"{kid_tag}_mhv2"] = km
@@ -305,7 +345,7 @@ def main():
                     msg += f" | {tag}_owh={fo:.2f} {kid_tag}_owh={ko:.2f}"
                 _save_json(jp, rec)
                 print(f"  [{track}/{arm}/{split}] {msg} ({time.time()-tj:.1f}s)", flush=True)
-            del m, ref_mhv2, ref_owh
+            del ext, ref_mhv2, ref_owh
             gc.collect()
             torch.cuda.empty_cache()
 
@@ -331,10 +371,11 @@ def main():
                         v = float(metric(t).item())
                     except torch.cuda.OutOfMemoryError:
                         torch.cuda.empty_cache()
-                        # Fallback downsample to 1024 long side for extreme resolutions
                         _, _, hh, ww = t.shape
                         sc = 1024.0 / max(hh, ww)
-                        t2 = torch.nn.functional.interpolate(t, size=(max(64, int(hh * sc)), max(64, int(ww * sc))), mode="area")
+                        t2 = torch.nn.functional.interpolate(
+                            t, size=(max(64, int(hh * sc)), max(64, int(ww * sc))), mode="area"
+                        )
                         v = float(metric(t2).item())
                     if math.isfinite(v):
                         vals.append(v)
