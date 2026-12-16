@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
 # Stub unused facexlib import in pyiqa/archs/topiq_arch.py (only needed for topiq_nr-face)
 for _mod in ("facexlib", "facexlib.utils", "facexlib.utils.face_restoration_helper"):
