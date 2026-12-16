@@ -1,0 +1,19 @@
+{
+  "track": "retrained",
+  "arm": "04_CoA_m61_Student",
+  "split": "real_test",
+  "n": 133,
+  "means": {
+    "fid_mhv2": 86.4846,
+    "kid_mhv2": 16.5427,
+    "liqe": 1.9075,
+    "topiq_nr": 0.4349,
+    "clipiqa+": 0.4437,
+    "qualiclip+": 0.4733,
+    "arniqa": 0.5382,
+    "hyperiqa": 0.3964,
+    "tres": 62.9016,
+    "fid_dinov2_mhv2": 1355.5626,
+    "kid_dinov2_mhv2": 849.8606
+  }
+}

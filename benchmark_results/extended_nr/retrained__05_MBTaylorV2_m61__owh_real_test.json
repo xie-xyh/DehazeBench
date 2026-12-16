@@ -1,0 +1,23 @@
+{
+  "track": "retrained",
+  "arm": "05_MBTaylorV2_m61",
+  "split": "owh_real_test",
+  "n": 500,
+  "means": {
+    "fid_mhv2": 83.7906,
+    "kid_mhv2": 25.4391,
+    "fid_owh": 78.3309,
+    "kid_owh": 34.5116,
+    "liqe": 1.7791,
+    "topiq_nr": 0.4061,
+    "clipiqa+": 0.5085,
+    "qualiclip+": 0.5305,
+    "arniqa": 0.499,
+    "hyperiqa": 0.388,
+    "tres": 57.8762,
+    "fid_dinov2_mhv2": 1341.0818,
+    "kid_dinov2_mhv2": 1731.2109,
+    "fid_dinov2_owh": 1370.6822,
+    "kid_dinov2_owh": 2990.3965
+  }
+}

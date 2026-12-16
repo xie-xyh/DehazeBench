@@ -1,0 +1,23 @@
+{
+  "track": "retrained",
+  "arm": "04_CoA_m61_FullCLIP",
+  "split": "owh_real_test",
+  "n": 500,
+  "means": {
+    "fid_mhv2": 96.7804,
+    "kid_mhv2": 37.4231,
+    "fid_owh": 98.5124,
+    "kid_owh": 55.9221,
+    "liqe": 1.3193,
+    "topiq_nr": 0.4123,
+    "clipiqa+": 0.3722,
+    "qualiclip+": 0.414,
+    "arniqa": 0.4788,
+    "hyperiqa": 0.3269,
+    "tres": 60.0456,
+    "fid_dinov2_mhv2": 1485.1279,
+    "kid_dinov2_mhv2": 2094.3783,
+    "fid_dinov2_owh": 1567.7783,
+    "kid_dinov2_owh": 3898.9477
+  }
+}

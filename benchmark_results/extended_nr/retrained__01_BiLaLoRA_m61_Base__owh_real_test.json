@@ -1,0 +1,23 @@
+{
+  "track": "retrained",
+  "arm": "01_BiLaLoRA_m61_Base",
+  "split": "owh_real_test",
+  "n": 500,
+  "means": {
+    "fid_mhv2": 90.6826,
+    "kid_mhv2": 32.0063,
+    "fid_owh": 84.4761,
+    "kid_owh": 41.2223,
+    "liqe": 1.5881,
+    "topiq_nr": 0.4054,
+    "clipiqa+": 0.4689,
+    "qualiclip+": 0.4932,
+    "arniqa": 0.5167,
+    "hyperiqa": 0.3764,
+    "tres": 58.4503,
+    "fid_dinov2_mhv2": 1362.6613,
+    "kid_dinov2_mhv2": 1777.2591,
+    "fid_dinov2_owh": 1385.7022,
+    "kid_dinov2_owh": 3112.115
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "track": "retrained",
+  "arm": "01_BiLaLoRA_m61_Full",
+  "split": "real_test",
+  "n": 133,
+  "means": {
+    "fid_mhv2": 83.2486,
+    "kid_mhv2": 12.9549,
+    "liqe": 2.1833,
+    "topiq_nr": 0.4358,
+    "clipiqa+": 0.5342,
+    "qualiclip+": 0.533,
+    "arniqa": 0.5612,
+    "hyperiqa": 0.4218,
+    "tres": 61.4143,
+    "fid_dinov2_mhv2": 1325.8508,
+    "kid_dinov2_mhv2": 740.8873
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "track": "retrained",
+  "arm": "05_MBTaylorV2_m61",
+  "split": "real_test",
+  "n": 133,
+  "means": {
+    "fid_mhv2": 81.2532,
+    "kid_mhv2": 10.074,
+    "liqe": 2.2862,
+    "topiq_nr": 0.4312,
+    "clipiqa+": 0.5563,
+    "qualiclip+": 0.5604,
+    "arniqa": 0.5434,
+    "hyperiqa": 0.4291,
+    "tres": 59.6983,
+    "fid_dinov2_mhv2": 1311.4946,
+    "kid_dinov2_mhv2": 702.1923
+  }
+}

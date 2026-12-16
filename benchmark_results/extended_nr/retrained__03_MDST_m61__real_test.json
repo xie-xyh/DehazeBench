@@ -1,0 +1,19 @@
+{
+  "track": "retrained",
+  "arm": "03_MDST_m61",
+  "split": "real_test",
+  "n": 133,
+  "means": {
+    "fid_mhv2": 82.0846,
+    "kid_mhv2": 12.6406,
+    "liqe": 1.9976,
+    "topiq_nr": 0.4353,
+    "clipiqa+": 0.4537,
+    "qualiclip+": 0.4835,
+    "arniqa": 0.5523,
+    "hyperiqa": 0.4184,
+    "tres": 65.8563,
+    "fid_dinov2_mhv2": 1382.3879,
+    "kid_dinov2_mhv2": 1059.8695
+  }
+}
