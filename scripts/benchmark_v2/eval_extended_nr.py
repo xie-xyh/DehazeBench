@@ -242,7 +242,7 @@ def main():
         jp = OUT_ROOT / f"{track}__{arm}__{split}.json"
         rec = _load_json(jp, track, arm, split, len(files))
         resolved.append((track, arm, split, files, jp, rec))
-        print(f"  - {track}/{arm}/{split}: N={len(files)} (existing keys={len(rec[means])})", flush=True)
+        print(f"  - {track}/{arm}/{split}: N={len(files)} (existing keys={len(rec["means"])})", flush=True)
 
     # 1. Distribution-level metrics: FID & KID (Inception-v3 + DINOv2)
     if not args.skip_fid:
